@@ -385,7 +385,7 @@ export default {
       quotaFilter: {
         button: 'Quota filters',
         title: 'Filter by cached OpenAI quota data',
-        hint: 'Uses the cached reset-credit count and 7d usage window shown in the list. Bounds are inclusive. Once a range is set, accounts without that cached value are hidden.',
+        hint: 'Uses the cached reset-credit count and 7d usage window shown in the list. Bounds are inclusive. Once a range is set, accounts without that cached value are hidden. Applying switches the platform and type to OpenAI / OAuth; choosing another platform or type clears the quota filters.',
         resetCredits: 'Reset credits',
         remaining7d: '7d remaining (%)',
         reset7dDays: '7d resets in (days)',
