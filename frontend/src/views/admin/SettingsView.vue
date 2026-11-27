@@ -1207,22 +1207,6 @@
                   />
                 </div>
 
-                <!-- Account Scope -->
-                <div class="mt-3">
-                  <label
-                    class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
-                  >
-                    {{ t("admin.settings.openaiFastPolicy.accountIds") }}
-                  </label>
-                  <p class="mb-2 text-xs text-gray-400 dark:text-gray-500">
-                    {{ t("admin.settings.openaiFastPolicy.accountIdsHint") }}
-                  </p>
-                  <OpenAIFastPolicyAccountSelector
-                    :model-value="rule.account_ids || []"
-                    @update:model-value="rule.account_ids = $event"
-                  />
-                </div>
-
                 <!-- Error Message (only when action=block) -->
                 <div v-if="rule.action === 'block'" class="mt-3">
                   <label
@@ -9022,7 +9006,6 @@ import {
 } from "@/utils/rechargeBonus";
 import RegistrationEmailBlacklistEditor from "@/components/admin/settings/RegistrationEmailBlacklistEditor.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
-import OpenAIFastPolicyAccountSelector from "@/views/admin/settings/OpenAIFastPolicyAccountSelector.vue";
 import { useClipboard } from "@/composables/useClipboard";
 import {
   useStepUp,
@@ -11195,7 +11178,6 @@ async function loadSettings() {
         settings.openai_fast_policy_settings.rules.map((rule) => ({
           ...rule,
           user_ids: rule.user_ids ? [...rule.user_ids] : [],
-          account_ids: rule.account_ids ? [...rule.account_ids] : [],
           model_whitelist: rule.model_whitelist
             ? [...rule.model_whitelist]
             : [],
@@ -11806,10 +11788,6 @@ async function saveSettings() {
               rule.user_ids && rule.user_ids.length > 0
                 ? [...rule.user_ids]
                 : undefined,
-            account_ids:
-              rule.account_ids && rule.account_ids.length > 0
-                ? [...rule.account_ids]
-                : undefined,
             error_message:
               rule.action === "block" ? rule.error_message : undefined,
             model_whitelist: hasWhitelist ? whitelist : undefined,
@@ -11903,7 +11881,6 @@ async function saveSettings() {
         updated.openai_fast_policy_settings.rules.map((rule) => ({
           ...rule,
           user_ids: rule.user_ids ? [...rule.user_ids] : [],
-          account_ids: rule.account_ids ? [...rule.account_ids] : [],
           model_whitelist: rule.model_whitelist
             ? [...rule.model_whitelist]
             : [],
@@ -12490,7 +12467,6 @@ function addOpenAIFastPolicyRule() {
     action: "filter",
     scope: "all",
     user_ids: [],
-    account_ids: [],
     error_message: "",
     model_whitelist: [],
     fallback_action: "pass",
