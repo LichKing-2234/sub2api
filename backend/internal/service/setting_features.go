@@ -1057,6 +1057,16 @@ func (s *SettingService) SetOpenAIFastPolicySettings(ctx context.Context, settin
 			}
 			seenUserIDs[userID] = struct{}{}
 		}
+		seenAccountIDs := make(map[int64]struct{}, len(rule.AccountIDs))
+		for j, accountID := range rule.AccountIDs {
+			if accountID <= 0 {
+				return fmt.Errorf("rule[%d]: account_ids[%d] must be positive", i, j)
+			}
+			if _, exists := seenAccountIDs[accountID]; exists {
+				return fmt.Errorf("rule[%d]: account_ids[%d] duplicates account_id %d", i, j, accountID)
+			}
+			seenAccountIDs[accountID] = struct{}{}
+		}
 		for j, pattern := range rule.ModelWhitelist {
 			trimmed := strings.TrimSpace(pattern)
 			if trimmed == "" {
