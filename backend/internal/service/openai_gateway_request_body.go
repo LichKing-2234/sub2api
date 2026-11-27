@@ -2123,11 +2123,16 @@ func (e *OpenAIFastBlockedError) Error() string { return e.Message }
 // Matching rules:
 //   - Scope filters by account type (all / oauth / apikey / bedrock)
 //   - UserIDs, when present, filters by the trusted Sub2API user that owns the API key
+//   - MinResetCredits, when > 0, requires the upstream account selected for the
+//     request to hold at least that many unexpired reset credits in its cached
+//     codex_reset_credit_snapshot
 //   - ServiceTier must be empty (= any), "all", "missing", or equal the normalized tier
 //   - ModelWhitelist narrows the rule to specific models; FallbackAction
 //     handles the non-matching case (default: pass)
-//   - User-specific rules take precedence over global rules; each group keeps
-//     the configured first-match order
+//   - Reset-credit rules take precedence over user-specific rules, which take
+//     precedence over global rules; each group keeps the configured first-match
+//     order. A rule with both MinResetCredits and UserIDs belongs to the
+//     reset-credit group and requires both to match.
 //
 // 与 Claude BetaPolicy 的差异（保留首条匹配 short-circuit）：
 //   - BetaPolicy 处理的是 anthropic-beta header 中的 token 集合，不同
@@ -2178,12 +2183,15 @@ func evaluateOpenAIFastPolicyWithSettings(settings *OpenAIFastPolicySettings, us
 	}
 	isOAuth := account != nil && account.IsOAuth()
 	isBedrock := account != nil && account.IsBedrock()
+	resetCredits, hasResetCredits := openAIFastPolicyAccountResetCredits(settings, account)
 
-	// 用户专属规则先于全局规则。规则组内仍按配置顺序首条命中，允许
-	// 管理员为某位用户配置例外，而不被先出现的全局规则覆盖。
-	for _, userScoped := range []bool{true, false} {
+	// 按重置卡数匹配的规则先于用户专属规则，用户专属规则先于全局规则。规则组内
+	// 仍按配置顺序首条命中，允许管理员为某类账号或某位用户配置例外，而不被先出现
+	// 的全局规则覆盖。同时设置卡数和用户的规则属于卡数层，两个条件都要满足。
+	for _, layer := range []int{openAIFastPolicyLayerResetCredits, openAIFastPolicyLayerUser, openAIFastPolicyLayerGlobal} {
 		for _, rule := range settings.Rules {
-			if (len(rule.UserIDs) > 0) != userScoped || !openAIFastPolicyUserMatches(rule.UserIDs, userID) {
+			if openAIFastPolicyRuleLayer(rule) != layer || !openAIFastPolicyUserMatches(rule.UserIDs, userID) ||
+				!openAIFastPolicyResetCreditsMatch(rule.MinResetCredits, resetCredits, hasResetCredits) {
 				continue
 			}
 			if !betaPolicyScopeMatches(rule.Scope, isOAuth, isBedrock) {
