@@ -544,6 +544,13 @@ import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
 import { fetchAllAccountIds } from '@/utils/accountSelection'
+import {
+  accountMatchesQuotaFilter,
+  accountQuotaFilterQueryParams,
+  emptyAccountQuotaFilterValues,
+  parseAccountQuotaFilterBounds,
+  type AccountQuotaFilterBounds
+} from '@/utils/accountQuotaFilter'
 import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
@@ -585,7 +592,7 @@ type AccountBulkEditTarget =
         privacy_mode?: string
         sort_by?: string
         sort_order?: AccountSortOrder
-      }
+      } & AccountQuotaFilterBounds
       previewCount: number
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
@@ -1160,6 +1167,7 @@ const {
     privacy_mode: '',
     group: '',
     search: '',
+    ...emptyAccountQuotaFilterValues(),
     lite: '1',
     include_scheduler_score: shouldIncludeSchedulerScore() ? '1' : '0',
     sort_by: sortState.sort_by,
@@ -1257,6 +1265,7 @@ const buildUpstreamBillingRateFilters = () => {
     group: typeof rawParams.group === 'string' ? rawParams.group : '',
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
+    ...accountQuotaFilterQueryParams(rawParams),
     sort_by: sortState.sort_by,
     sort_order: sortState.sort_order
   }
@@ -2141,6 +2150,7 @@ const buildBulkEditFilterSnapshot = () => {
     group: typeof rawParams.group === 'string' ? rawParams.group : '',
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
+    ...parseAccountQuotaFilterBounds(rawParams),
     sort_by: typeof rawParams.sort_by === 'string' ? rawParams.sort_by : '',
     sort_order: sortOrder
   }
@@ -2218,6 +2228,7 @@ const buildAccountQueryFilters = () => ({
   group: params.group || '',
   privacy_mode: params.privacy_mode || '',
   search: params.search || '',
+  ...accountQuotaFilterQueryParams(params),
   sort_by: sortState.sort_by,
   sort_order: sortState.sort_order
 })
@@ -2262,6 +2273,7 @@ const accountMatchesCurrentFilters = (account: Account) => {
   }
   const search = String(filters.search || '').trim().toLowerCase()
   if (search && !account.name.toLowerCase().includes(search)) return false
+  if (!accountMatchesQuotaFilter(account, parseAccountQuotaFilterBounds(filters))) return false
   return true
 }
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
