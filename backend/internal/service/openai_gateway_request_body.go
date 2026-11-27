@@ -2123,14 +2123,11 @@ func (e *OpenAIFastBlockedError) Error() string { return e.Message }
 // Matching rules:
 //   - Scope filters by account type (all / oauth / apikey / bedrock)
 //   - UserIDs, when present, filters by the trusted Sub2API user that owns the API key
-//   - AccountIDs, when present, filters by the upstream account selected for the request
 //   - ServiceTier must be empty (= any), "all", "missing", or equal the normalized tier
 //   - ModelWhitelist narrows the rule to specific models; FallbackAction
 //     handles the non-matching case (default: pass)
-//   - Account-specific rules take precedence over user-specific rules, which
-//     take precedence over global rules; each group keeps the configured
-//     first-match order. A rule with both AccountIDs and UserIDs belongs to the
-//     account group and requires both to match.
+//   - User-specific rules take precedence over global rules; each group keeps
+//     the configured first-match order
 //
 // 与 Claude BetaPolicy 的差异（保留首条匹配 short-circuit）：
 //   - BetaPolicy 处理的是 anthropic-beta header 中的 token 集合，不同
@@ -2181,19 +2178,12 @@ func evaluateOpenAIFastPolicyWithSettings(settings *OpenAIFastPolicySettings, us
 	}
 	isOAuth := account != nil && account.IsOAuth()
 	isBedrock := account != nil && account.IsBedrock()
-	accountID := int64(0)
-	if account != nil {
-		accountID = account.ID
-	}
 
-	// 账号专属规则先于用户专属规则，用户专属规则先于全局规则。每一层内仍按
-	// 配置顺序首条命中，允许管理员为某个账号或某位用户配置例外，而不被先出现
-	// 的更宽泛规则覆盖。同时指定账号和用户的规则属于账号层，且两者都要满足。
-	for _, specificity := range []int{openAIFastPolicySpecificityAccount, openAIFastPolicySpecificityUser, openAIFastPolicySpecificityGlobal} {
+	// 用户专属规则先于全局规则。规则组内仍按配置顺序首条命中，允许
+	// 管理员为某位用户配置例外，而不被先出现的全局规则覆盖。
+	for _, userScoped := range []bool{true, false} {
 		for _, rule := range settings.Rules {
-			if openAIFastPolicyRuleSpecificity(rule) != specificity ||
-				!openAIFastPolicyAccountMatches(rule.AccountIDs, accountID) ||
-				!openAIFastPolicyUserMatches(rule.UserIDs, userID) {
+			if (len(rule.UserIDs) > 0) != userScoped || !openAIFastPolicyUserMatches(rule.UserIDs, userID) {
 				continue
 			}
 			if !betaPolicyScopeMatches(rule.Scope, isOAuth, isBedrock) {
@@ -2237,42 +2227,6 @@ func openAIFastPolicyUserMatches(ruleUserIDs []int64, userID int64) bool {
 	}
 	for _, ruleUserID := range ruleUserIDs {
 		if ruleUserID == userID {
-			return true
-		}
-	}
-	return false
-}
-
-// OpenAI fast policy 规则层级，数值越大越优先。
-const (
-	openAIFastPolicySpecificityGlobal = iota
-	openAIFastPolicySpecificityUser
-	openAIFastPolicySpecificityAccount
-)
-
-func openAIFastPolicyRuleSpecificity(rule OpenAIFastPolicyRule) int {
-	switch {
-	case len(rule.AccountIDs) > 0:
-		return openAIFastPolicySpecificityAccount
-	case len(rule.UserIDs) > 0:
-		return openAIFastPolicySpecificityUser
-	default:
-		return openAIFastPolicySpecificityGlobal
-	}
-}
-
-// openAIFastPolicyAccountMatches reports whether the upstream account selected
-// for the request is targeted by the rule. An empty list matches every account;
-// a non-empty list never matches an unknown (zero) account ID.
-func openAIFastPolicyAccountMatches(ruleAccountIDs []int64, accountID int64) bool {
-	if len(ruleAccountIDs) == 0 {
-		return true
-	}
-	if accountID <= 0 {
-		return false
-	}
-	for _, ruleAccountID := range ruleAccountIDs {
-		if ruleAccountID == accountID {
 			return true
 		}
 	}
