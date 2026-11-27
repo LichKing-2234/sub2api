@@ -1473,6 +1473,10 @@ func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filte
 	const pageSize = 500
 	page := 1
 	accountIDs := make([]int64, 0, pageSize)
+	if err := filters.Quota.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid quota filter: %w", err)
+	}
+	ctx = WithAccountListQuotaFilter(ctx, filters.Quota)
 
 	for {
 		accounts, total, err := s.ListAccounts(

@@ -243,6 +243,25 @@ export default {
         batchPartial: '倍率探测部分完成：成功 {success} 个，失败 {failed} 个'
       },
       allPrivacyModes: '全部Privacy状态',
+      quotaFilter: {
+        button: '额度筛选',
+        title: '按缓存的 OpenAI 额度数据筛选',
+        hint: '数据来自账号列表已缓存的「次数」与 7d 用量窗口，区间包含边界。启用某项后，没有该项缓存数据的账号不会显示。',
+        resetCredits: '重置卡次数',
+        remaining7d: '7d 剩余额度（%）',
+        reset7dDays: '7d 下次重置（天后）',
+        min: '最小',
+        max: '最大',
+        apply: '应用',
+        clear: '清空',
+        errors: {
+          number: '请输入数字',
+          integer: '请输入整数',
+          rangePercent: '请输入 0 到 100 之间的值',
+          rangeNonNegative: '不能小于 0',
+          order: '最小值不能大于最大值'
+        }
+      },
       privacyUnset: '未设置',
       privacyTrainingOff: '已关闭训练数据共享',
       privacyCfBlocked: '被 Cloudflare 拦截，训练可能仍开启',
