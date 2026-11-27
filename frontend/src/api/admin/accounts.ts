@@ -5,6 +5,7 @@
 
 import { apiClient } from '../client'
 import type { OpenAIReferralRefreshResult, OpenAIReferralSendResult } from '@/types/openaiReferrals'
+import { accountQuotaFilterQueryParams, type AccountQuotaFilterKey } from '@/utils/accountQuotaFilter'
 import type {
   Account,
   AccountListItem,
@@ -36,6 +37,13 @@ import type {
 } from '@/types'
 
 /**
+ * Optional OpenAI quota filter bounds accepted by the account list, export,
+ * upstream-billing-rate and filtered bulk-update endpoints. Empty strings are
+ * treated as unset. See utils/accountQuotaFilter.
+ */
+export type AccountQuotaFilterParams = Partial<Record<AccountQuotaFilterKey, string | number>>
+
+/**
  * List all accounts with pagination
  * @param page - Page number (default: 1)
  * @param pageSize - Items per page (default: 20)
@@ -56,7 +64,7 @@ export async function list(
     include_scheduler_score?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
-  },
+  } & AccountQuotaFilterParams,
   options?: {
     signal?: AbortSignal
   }
@@ -96,7 +104,7 @@ export async function getUpstreamBillingRatesWithEtag(
     privacy_mode?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
-  },
+  } & AccountQuotaFilterParams,
   options?: {
     signal?: AbortSignal
     etag?: string | null
@@ -131,7 +139,7 @@ export async function listWithEtag(
     include_scheduler_score?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
-  },
+  } & AccountQuotaFilterParams,
   options?: {
     signal?: AbortSignal
     etag?: string | null
@@ -732,7 +740,7 @@ export async function exportData(options?: {
     search?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
-  }
+  } & AccountQuotaFilterParams
   includeProxies?: boolean
 }): Promise<AdminDataPayload> {
   const params: Record<string, string> = {}
@@ -748,6 +756,7 @@ export async function exportData(options?: {
     if (search) params.search = search
     if (sort_by) params.sort_by = sort_by
     if (sort_order) params.sort_order = sort_order
+    Object.assign(params, accountQuotaFilterQueryParams(options.filters))
   }
   if (options?.includeProxies === false) {
     params.include_proxies = 'false'

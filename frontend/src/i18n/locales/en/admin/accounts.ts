@@ -382,6 +382,25 @@ export default {
         batchPartial: 'Probe partially completed: {success} succeeded, {failed} failed'
       },
       allPrivacyModes: 'All Privacy States',
+      quotaFilter: {
+        button: 'Quota filters',
+        title: 'Filter by cached OpenAI quota data',
+        hint: 'Uses the cached reset-credit count and 7d usage window shown in the list. Bounds are inclusive. Once a range is set, accounts without that cached value are hidden.',
+        resetCredits: 'Reset credits',
+        remaining7d: '7d remaining (%)',
+        reset7dDays: '7d resets in (days)',
+        min: 'Min',
+        max: 'Max',
+        apply: 'Apply',
+        clear: 'Clear',
+        errors: {
+          number: 'Enter a number',
+          integer: 'Enter a whole number',
+          rangePercent: 'Enter a value from 0 to 100',
+          rangeNonNegative: 'Cannot be negative',
+          order: 'Min cannot exceed max'
+        }
+      },
       privacyUnset: 'Unset',
       privacyTrainingOff: 'Training data sharing disabled',
       privacyCfBlocked: 'Blocked by Cloudflare, training may still be on',

@@ -564,6 +564,10 @@ func (h *AccountHandler) resolveExportAccounts(ctx context.Context, ids []int64,
 		}
 	}
 
+	ctx, err := withAccountListQuotaFilterQuery(ctx, c)
+	if err != nil {
+		return nil, err
+	}
 	return h.listAccountsFiltered(ctx, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
 }
 
