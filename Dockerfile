@@ -15,6 +15,26 @@ ARG GOPROXY=https://goproxy.cn,direct
 ARG GOSUMDB=sum.golang.google.cn
 ARG NPM_CONFIG_REGISTRY=
 
+# Optional provider authorization service, built with --target authorization-adapter.
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE} AS authorization-adapter-builder
+ARG TARGETOS
+ARG TARGETARCH
+ARG GOPROXY
+ARG GOSUMDB
+WORKDIR /src
+COPY backend/go.mod backend/go.sum ./
+COPY backend/cmd/authorization-adapter/ ./cmd/authorization-adapter/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -mod=readonly -trimpath -ldflags="-s -w" -o /adapter ./cmd/authorization-adapter
+
+FROM scratch AS authorization-adapter
+COPY --from=authorization-adapter-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=authorization-adapter-builder /adapter /adapter
+USER 65532:65532
+ENTRYPOINT ["/adapter"]
+
 # -----------------------------------------------------------------------------
 # Stage 1: Frontend Builder
 # -----------------------------------------------------------------------------

@@ -1,0 +1,36 @@
+# Sub2API model authorization discovery
+
+This optional supplier process exposes the agent-infra V1 manifest and model authorization discovery routes. Each installation serves one operator-approved instance ID and one service identity. The default Sub2API server image and command do not start the Adapter.
+
+Build from the supplier repository root.
+
+```sh
+docker buildx build --platform linux/amd64 --target authorization-adapter --output type=oci,dest=adapter.oci .
+```
+
+For a local binary and package tests, use the same Go version declared in `backend/go.mod`.
+
+```sh
+cd backend
+go test ./cmd/authorization-adapter
+CGO_ENABLED=0 go build -trimpath -o /tmp/sub2api-authorization-adapter ./cmd/authorization-adapter
+```
+
+The executable requires `-config` pointing to a JSON file and `-database-url-file` pointing to a mounted PostgreSQL connection string. It listens on loopback by default. Configure `-listen` for the supplier's network and place it behind the approved HTTPS origin. The operator provides these JSON properties.
+
+| Property | Value |
+| --- | --- |
+| `instanceId` | Exact platform registration ID. Use a separate instance configuration for each model endpoint. |
+| `serviceTokenSha256` | Hex SHA-256 of the exact unprefixed service bearer. Deliver the high-entropy bearer to the platform using its write-only credential channel. |
+| `accounts` | Object mapping each trusted platform subject to its verified Sub2API user ID. An empty object allows no subjects. |
+| `eligibleGroupIds` | Nonempty array of supplier-approved positive group IDs for this instance. |
+
+The discovery query runs as a dedicated read-only database role. Grant schema usage and column-level SELECT on `public.users(id,status,deleted_at,restrict_public_groups)`, `public.groups(id,status,deleted_at,is_exclusive,subscription_type)`, `public.api_keys(id,user_id,group_id,status,quota,quota_used,expires_at,deleted_at)`, `public.user_allowed_groups(user_id,group_id)`, and `public.user_subscriptions(user_id,group_id,status,expires_at,deleted_at)`. Use a protected connection and supply the database credentials separately from the mapping. Configuration takes effect when this process starts.
+
+Both routes authenticate the service. Manifest validation checks access to the query columns. Discovery requires an active user, active group, and an active unexpired key with remaining quota. For standard public groups, the default grants access unless the account restricts public groups. Restricted public groups and exclusive standard groups require the user's explicit group membership. A subscription group requires a current active, unexpired subscription for the same user and group. An ungrouped key cannot match the configured eligible groups. These decisions follow `User.CanBindGroup` and `GetActiveByUserIDAndGroupID` in this supplier revision. The gateway evaluates live balance, billing limits, model access and service availability on the actual inference request.
+
+This candidate returns items in ascending numeric Key ID for both endpoint configurations. The supplier must confirm the intended ordering and eligible groups for each production endpoint. Unknown subjects and inactive accounts receive 403. Active accounts without candidates receive an empty list. More than 256 candidates or a failed database read yields 503. Responses include only references and generated display names.
+
+Set `SUB2API_ADAPTER_TEST_DSN` to a disposable, migrated PostgreSQL database to run `TestPostgresPersistentEntitlements`. The test keeps its data in a rolled-back transaction and checks that revocation, user restrictions and subscription expiry take effect while the Key remains active.
+
+This component implements discovery. Payer verification for Agent defaults, versioned execution material delivery, and per-channel billing acceptance have separate contracts.
