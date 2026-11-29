@@ -25,7 +25,7 @@ func TestProtocol(t *testing.T) {
 	}
 	defer db.Close()
 	digest := sha256.Sum256([]byte(good))
-	cfg := config{"supplier-instance", hex.EncodeToString(digest[:]), map[string]int64{"one": 8, "two": 12}, []int64{9}}
+	cfg := config{"supplier-instance", hex.EncodeToString(digest[:]), map[string]int64{"one": 8, "two": 12}, []int64{9}, nil}
 	hash, err := cfg.validate()
 	if err != nil {
 		t.Fatal(err)
@@ -74,19 +74,25 @@ func TestProtocol(t *testing.T) {
 	}
 	mock.ExpectQuery(candidateQuery).WithArgs(8, "{9}").WillReturnRows(rows)
 	call(http.MethodPost, discoveryPath, good, one, 503, "")
+	call(http.MethodPost, versionedDiscoveryPath, good, `{"schemaVersion":2,"subjectId":"one"}`, 404, "")
+	handler.cfg.AuthorizationVersions = map[string]string{"98": "issuer-revision-1", "120": "unrelated"}
+	mock.ExpectQuery(candidateQuery).WithArgs(8, "{9}").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2).AddRow(98))
+	call(http.MethodPost, versionedDiscoveryPath, good, `{"schemaVersion":2,"subjectId":"one"}`, 200, `{"schemaVersion":2,"instanceId":"supplier-instance","subjectId":"one","items":[{"ref":"98","displayName":"Relay 授权 #98","version":"issuer-revision-1"}]}`)
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestRejectsIncompleteOrUnsafeConfig(t *testing.T) {
-	valid := config{"supplier-instance", strings.Repeat("01", 32), map[string]int64{"verified": 123}, []int64{9}}
+	valid := config{"supplier-instance", strings.Repeat("01", 32), map[string]int64{"verified": 123}, []int64{9}, nil}
 	for _, change := range []func(*config){
 		func(c *config) { c.InstanceID = "Bad ID" },
 		func(c *config) { c.ServiceTokenSHA256 = "bad" },
 		func(c *config) { c.EligibleGroupIDs = nil },
 		func(c *config) { c.EligibleGroupIDs = []int64{0} },
 		func(c *config) { c.Accounts = nil },
+		func(c *config) { c.AuthorizationVersions = map[string]string{"01": "issuer-v1"} },
+		func(c *config) { c.AuthorizationVersions = map[string]string{"1": "  "} },
 		func(c *config) { c.Accounts = map[string]int64{"verified": 0} },
 	} {
 		cfg := valid

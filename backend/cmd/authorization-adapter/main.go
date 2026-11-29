@@ -24,12 +24,15 @@ import (
 
 const manifestPath = "/.well-known/agent-infra-adapter"
 const discoveryPath = "/v1/model-authorizations"
+const versionedDiscoveryPath = "/v2/model-authorizations"
 
 type config struct {
 	InstanceID         string           `json:"instanceId"`
 	ServiceTokenSHA256 string           `json:"serviceTokenSha256"`
 	Accounts           map[string]int64 `json:"accounts"`
 	EligibleGroupIDs   []int64          `json:"eligibleGroupIds"`
+	// Issuer-provided, immutable version per Sub2API Key ID. Contains no credentials.
+	AuthorizationVersions map[string]string `json:"authorizationVersions,omitempty"`
 }
 
 var instanceIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
@@ -48,6 +51,12 @@ func (c config) validate() ([]byte, error) {
 	for subject, account := range c.Accounts {
 		if subject == "" || utf8.RuneCountInString(subject) > 256 || account < 1 {
 			return nil, errors.New("invalid subject mapping")
+		}
+	}
+	for ref, version := range c.AuthorizationVersions {
+		id, err := strconv.ParseInt(ref, 10, 64)
+		if err != nil || id < 1 || strconv.FormatInt(id, 10) != ref || strings.TrimSpace(version) == "" || len(version) > 256 {
+			return nil, errors.New("invalid authorization version")
 		}
 	}
 	return digest, nil
@@ -86,6 +95,7 @@ ORDER BY candidate.id`
 type item struct {
 	Ref         string `json:"ref"`
 	DisplayName string `json:"displayName"`
+	Version     string `json:"version,omitempty"`
 }
 
 type adapter struct {
@@ -136,7 +146,8 @@ func decode(r io.Reader, target any) error {
 func (a *adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	manifest := r.Method == http.MethodGet && r.URL.Path == manifestPath
-	discover := r.Method == http.MethodPost && r.URL.Path == discoveryPath
+	versioned := r.Method == http.MethodPost && r.URL.Path == versionedDiscoveryPath && a.cfg.AuthorizationVersions != nil
+	discover := r.Method == http.MethodPost && (r.URL.Path == discoveryPath || versioned)
 	if !manifest && !discover {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -168,8 +179,12 @@ func (a *adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		SchemaVersion int    `json:"schemaVersion"`
 		SubjectID     string `json:"subjectId"`
 	}
+	expectedVersion := 1
+	if versioned {
+		expectedVersion = 2
+	}
 	if err := decode(http.MaxBytesReader(w, r.Body, 4096), &query); err != nil ||
-		query.SchemaVersion != 1 || query.SubjectID == "" || utf8.RuneCountInString(query.SubjectID) > 256 {
+		query.SchemaVersion != expectedVersion || query.SubjectID == "" || utf8.RuneCountInString(query.SubjectID) > 256 {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -187,13 +202,23 @@ func (a *adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	if versioned {
+		available := make([]item, 0, len(items))
+		for _, candidate := range items {
+			if version, ok := a.cfg.AuthorizationVersions[candidate.Ref]; ok {
+				candidate.Version = version
+				available = append(available, candidate)
+			}
+		}
+		items = available
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
 		SchemaVersion int    `json:"schemaVersion"`
 		InstanceID    string `json:"instanceId"`
 		SubjectID     string `json:"subjectId"`
 		Items         []item `json:"items"`
-	}{1, a.cfg.InstanceID, query.SubjectID, items})
+	}{expectedVersion, a.cfg.InstanceID, query.SubjectID, items})
 }
 
 func run() error {
