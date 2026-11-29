@@ -3,6 +3,7 @@ package handler
 import (
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ const keyBillingInfoSchemaVersion = 1
 
 type keyBillingInfoResponse struct {
 	*service.BillingGroupInfo
+	AuthorizationRef        string    `json:"authorization_ref,omitempty"`
 	Object                  string    `json:"object"`
 	SchemaVersion           int       `json:"schema_version"`
 	BillingScope            string    `json:"billing_scope"`
@@ -61,6 +63,9 @@ func (h *GatewayHandler) KeyBillingInfo(c *gin.Context) {
 	}
 
 	info := buildKeyBillingInfo(apiKey, resolvedRate, timezone.Now())
+	if keyBillingIncludes(c, "authorization_ref") && apiKey.ID > 0 {
+		info.AuthorizationRef = strconv.FormatInt(apiKey.ID, 10)
+	}
 	if keyBillingIncludes(c, "group") {
 		group, err := h.apiKeyService.GetBillingGroupInfo(c.Request.Context(), *apiKey.GroupID, c.GetHeader("Accept-Language"))
 		if err != nil {

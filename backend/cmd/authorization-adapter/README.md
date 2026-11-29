@@ -22,7 +22,8 @@ The executable requires `-config` pointing to a JSON file and `-database-url-fil
 | --- | --- |
 | `instanceId` | Exact platform registration ID. Use a separate instance configuration for each model endpoint. |
 | `serviceTokenSha256` | Hex SHA-256 of the exact unprefixed service bearer. Deliver the high-entropy bearer to the platform using its write-only credential channel. |
-| `accounts` | Object mapping each trusted platform subject to its verified Sub2API user ID. An empty object allows no subjects. |
+| `accounts` | Object mapping each trusted platform employee to their verified Sub2API user ID. An empty object allows no subjects. |
+| `agentAccounts` | Optional, separate mapping from the platform Agent ID to the Sub2API account approved to pay for that Agent. An empty object enables the typed protocol with no mapped Agents. |
 | `eligibleGroupIds` | Nonempty array of supplier-approved positive group IDs for this instance. |
 | `authorizationVersions` | Optional mapping from canonical decimal Key IDs to their immutable issuer versions. Publish a version only when the issuer can identify that exact authorization for this installation. |
 
@@ -36,4 +37,8 @@ Set `SUB2API_ADAPTER_TEST_DSN` to a disposable, migrated PostgreSQL database to 
 
 With `authorizationVersions` configured, `POST /v2/model-authorizations` takes the same trusted subject with `schemaVersion: 2`. It returns the currently entitled, mapped items in supplier order, each with its issuer version. Without the mapping this route returns 404. The provider continues to serve the V1 response for existing callers.
 
-This component implements discovery. Payer verification for Agent defaults, versioned execution material delivery, and per-channel billing acceptance have separate contracts.
+When `agentAccounts` and `authorizationVersions` are configured, `POST /v3/model-authorizations` accepts `schemaVersion: 3`, a trusted `subjectId` and the exact `purpose` (`personal` or `agent-default`). The response echoes all three plus the instance ID. The Agent and employee maps are independent even for identical IDs. The caller derives the Agent ID from its authorized platform resource. The supplier must verify the mapping before adding an entry.
+
+A caller verifying a manual Key can request `GET /v1/sub2api/billing?include=authorization_ref` at the trusted gateway for this instance with the supplied Key. The optional `authorization_ref` comes from the authenticated Key's database ID. Require an exact match in the same instance's fresh typed directory for the intended payer before accepting the Key. The discovery service receives only the payer and purpose. No model requests are needed for this identity check.
+
+Versioned execution material delivery and per-channel billing acceptance require independent verification.

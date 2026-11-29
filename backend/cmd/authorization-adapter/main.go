@@ -25,11 +25,13 @@ import (
 const manifestPath = "/.well-known/agent-infra-adapter"
 const discoveryPath = "/v1/model-authorizations"
 const versionedDiscoveryPath = "/v2/model-authorizations"
+const typedDiscoveryPath = "/v3/model-authorizations"
 
 type config struct {
 	InstanceID         string           `json:"instanceId"`
 	ServiceTokenSHA256 string           `json:"serviceTokenSha256"`
 	Accounts           map[string]int64 `json:"accounts"`
+	AgentAccounts      map[string]int64 `json:"agentAccounts,omitempty"`
 	EligibleGroupIDs   []int64          `json:"eligibleGroupIds"`
 	// Issuer-provided, immutable version per Sub2API Key ID. Contains no credentials.
 	AuthorizationVersions map[string]string `json:"authorizationVersions,omitempty"`
@@ -48,9 +50,11 @@ func (c config) validate() ([]byte, error) {
 			return nil, errors.New("invalid eligible group")
 		}
 	}
-	for subject, account := range c.Accounts {
-		if subject == "" || utf8.RuneCountInString(subject) > 256 || account < 1 {
-			return nil, errors.New("invalid subject mapping")
+	for _, mappings := range []map[string]int64{c.Accounts, c.AgentAccounts} {
+		for subject, account := range mappings {
+			if subject == "" || utf8.RuneCountInString(subject) > 256 || account < 1 {
+				return nil, errors.New("invalid subject mapping")
+			}
 		}
 	}
 	for ref, version := range c.AuthorizationVersions {
@@ -146,7 +150,8 @@ func decode(r io.Reader, target any) error {
 func (a *adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	manifest := r.Method == http.MethodGet && r.URL.Path == manifestPath
-	versioned := r.Method == http.MethodPost && r.URL.Path == versionedDiscoveryPath && a.cfg.AuthorizationVersions != nil
+	typed := r.URL.Path == typedDiscoveryPath && a.cfg.AgentAccounts != nil
+	versioned := r.Method == http.MethodPost && (r.URL.Path == versionedDiscoveryPath || typed) && a.cfg.AuthorizationVersions != nil
 	discover := r.Method == http.MethodPost && (r.URL.Path == discoveryPath || versioned)
 	if !manifest && !discover {
 		w.WriteHeader(http.StatusNotFound)
@@ -176,11 +181,14 @@ func (a *adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var query struct {
-		SchemaVersion int    `json:"schemaVersion"`
-		SubjectID     string `json:"subjectId"`
+		Purpose       *string `json:"purpose"`
+		SchemaVersion int     `json:"schemaVersion"`
+		SubjectID     string  `json:"subjectId"`
 	}
 	expectedVersion := 1
-	if versioned {
+	if typed {
+		expectedVersion = 3
+	} else if versioned {
 		expectedVersion = 2
 	}
 	if err := decode(http.MaxBytesReader(w, r.Body, 4096), &query); err != nil ||
@@ -188,7 +196,20 @@ func (a *adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	account, ok := a.cfg.Accounts[query.SubjectID]
+	mappings := a.cfg.Accounts
+	if typed {
+		if query.Purpose == nil || (*query.Purpose != "personal" && *query.Purpose != "agent-default") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if *query.Purpose == "agent-default" {
+			mappings = a.cfg.AgentAccounts
+		}
+	} else if query.Purpose != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	account, ok := mappings[query.SubjectID]
 	if !ok {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -214,11 +235,12 @@ func (a *adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
-		SchemaVersion int    `json:"schemaVersion"`
-		InstanceID    string `json:"instanceId"`
-		SubjectID     string `json:"subjectId"`
-		Items         []item `json:"items"`
-	}{expectedVersion, a.cfg.InstanceID, query.SubjectID, items})
+		SchemaVersion int     `json:"schemaVersion"`
+		InstanceID    string  `json:"instanceId"`
+		SubjectID     string  `json:"subjectId"`
+		Purpose       *string `json:"purpose,omitempty"`
+		Items         []item  `json:"items"`
+	}{expectedVersion, a.cfg.InstanceID, query.SubjectID, query.Purpose, items})
 }
 
 func run() error {

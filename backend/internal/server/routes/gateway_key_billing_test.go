@@ -164,12 +164,25 @@ func TestGatewayRoutesKeyBillingInfoEndToEnd(t *testing.T) {
 		var body map[string]any
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 		require.Equal(t, "sub2api.key_billing", body["object"])
+		require.NotContains(t, body, "authorization_ref")
 		require.NotContains(t, body, "group_name")
 		require.NotContains(t, body, "group_description")
 		require.Equal(t, 0.75, body["effective_rate_multiplier"])
 		require.Equal(t, 1, rateRepo.lookupCalls)
 	})
 
+	t.Run("optional authorization ref belongs to the authenticated key", func(t *testing.T) {
+		router, _, key := newKeyBillingRouteTestRouter(config.RunModeStandard, nil)
+		req := httptest.NewRequest(http.MethodGet, "/v1/sub2api/billing?include=authorization_ref&authorization_ref=999", nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		require.Equal(t, "100", body["authorization_ref"])
+		require.NotContains(t, w.Body.String(), key)
+	})
 	t.Run("requested group belongs to the calling key", func(t *testing.T) {
 		router, _, key := newKeyBillingRouteTestRouter(config.RunModeStandard, nil)
 		req := httptest.NewRequest(http.MethodGet, "/v1/sub2api/billing?include=group&group_id=99", nil)
