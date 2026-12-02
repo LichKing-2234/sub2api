@@ -36,7 +36,7 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 	if len(alternatives) == 0 {
 		return []service.Account{}, 0, nil
 	}
-	q := r.accountListFilteredQuery(platform, kind, status, "", groupID, "").Where(dbaccount.Or(alternatives...))
+	q := r.accountListFilteredQuery(ctx, platform, kind, status, "", groupID, "").Where(dbaccount.Or(alternatives...))
 	if search != "" {
 		matches := []dbpredicate.Account{dbaccount.NameContainsFold(search)}
 		identityScope := scopedAdminAccountPredicates(principal.Policy, "accounts.identity.read")
@@ -269,7 +269,7 @@ func (r *accountRepository) ScopedAdminCodexCandidates(ctx context.Context, iden
 			ID          int64
 			Credentials json.RawMessage
 		}
-		err := r.accountListFilteredQuery(service.PlatformOpenAI, service.AccountTypeOAuth, "", "", 0, "").
+		err := r.accountListFilteredQuery(ctx, service.PlatformOpenAI, service.AccountTypeOAuth, "", "", 0, "").
 			Where(dbaccount.Or(scope...), match).Order(dbaccount.ByID(entsql.OrderDesc())).Limit(1).
 			Select(dbaccount.FieldID).Aggregate(func(s *entsql.Selector) string {
 			c := s.C(dbaccount.FieldCredentials)

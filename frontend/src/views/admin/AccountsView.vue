@@ -745,6 +745,7 @@ const ACCOUNT_SORTABLE_KEYS = new Set([
   'priority',
   'rate_multiplier',
   'upstream_billing_rate',
+  'today_stats',
   'last_used_at',
   'created_at',
   'expires_at'
@@ -1884,7 +1885,9 @@ const allColumns = computed(() => {
     { key: 'capacity', label: t('admin.accounts.columns.capacity'), sortable: false },
     { key: 'status', label: t('admin.accounts.columns.status'), sortable: true },
     { key: 'schedulable', label: t('admin.accounts.columns.schedulable'), sortable: true },
-    { key: 'today_stats', label: t('admin.accounts.columns.todayStats'), sortable: false }
+    // Sorting today's stats orders accounts by today's upstream error count, the
+    // cell number operators scan for unhealthy accounts.
+    { key: 'today_stats', label: t('admin.accounts.columns.todayStats'), sortable: true }
   ]
   if (!authStore.isSimpleMode) {
     c.push({ key: 'groups', label: t('admin.accounts.columns.groups'), sortable: false })
@@ -2257,11 +2260,14 @@ const accountMatchesCurrentFilters = (account: Account) => {
   }
   if (filters.group) {
     const groupIds = account.group_ids ?? account.groups?.map((group) => group.id) ?? []
-    if (filters.group === ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE) {
-      if (groupIds.length > 0) return false
-    } else if (!groupIds.includes(Number(filters.group))) {
-      return false
-    }
+    const selected = String(filters.group).split(',').map((value: string) => value.trim()).filter(Boolean)
+    const includesUngrouped = selected.includes(ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE)
+    const selectedGroupIDs = new Set(
+      selected.filter((value: string) => value !== ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE).map(Number)
+    )
+    const matchesGroup = groupIds.some(id => selectedGroupIDs.has(id))
+    const matchesUngrouped = groupIds.length === 0 && includesUngrouped
+    if (!matchesGroup && !matchesUngrouped) return false
   }
   const privacyMode = typeof account.extra?.privacy_mode === 'string' ? account.extra.privacy_mode : ''
   if (filters.privacy_mode) {
