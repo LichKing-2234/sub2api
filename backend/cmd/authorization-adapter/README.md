@@ -42,3 +42,9 @@ When `agentAccounts` and `authorizationVersions` are configured, `POST /v3/model
 A caller verifying a manual Key can request `GET /v1/sub2api/billing?include=authorization_ref` at the trusted gateway for this instance with the supplied Key. The optional `authorization_ref` comes from the authenticated Key's database ID. Require an exact match in the same instance's fresh typed directory for the intended payer before accepting the Key. The discovery service receives only the payer and purpose. No model requests are needed for this identity check.
 
 Versioned execution material delivery and per-channel billing acceptance require independent verification.
+
+## Supplier image release
+
+The `Authorization Adapter` workflow checks every pull request with read-only permissions. It applies the entitlement-test migrations to a disposable local PostgreSQL database owned by a non-superuser role, then runs the Adapter race tests, vet and authenticated billing-reference route tests. The same checks must pass before an image is published.
+
+After supplier review and release approval, the supplier creates an `authorization-adapter-v*` tag on the approved commit. Only that tag push enables the publishing job's package-write permission. It builds the existing `authorization-adapter` Dockerfile target for `linux/amd64` and records `ghcr.io/<owner>/<repository>-authorization-adapter@sha256:<digest>` in the run summary, with source and revision labels. Deployments must use that recorded digest. A pull request does not publish an image; publishing does not register or enable an instance in agent-infra.

@@ -1,0 +1,84 @@
+name: Authorization Adapter
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'authorization-adapter-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Verify Go version
+        run: go version | grep -q 'go1.27.4'
+
+      - name: Start the runner's disposable PostgreSQL database
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres createuser --no-superuser --no-createdb --no-createrole "$USER"
+          sudo -u postgres createdb --owner="$USER" adapter_release_test
+
+      - name: Test authorization Adapter and authenticated billing reference
+        working-directory: backend
+        env:
+          SUB2API_ADAPTER_TEST_DSN: host=/var/run/postgresql dbname=adapter_release_test sslmode=disable
+        run: |
+          for migration in \
+            001_init.sql 003_subscription.sql 007_add_user_allowed_groups.sql \
+            012_add_user_subscription_soft_delete.sql 045_add_api_key_quota.sql \
+            231_user_restrict_public_groups.sql
+          do
+            psql "$SUB2API_ADAPTER_TEST_DSN" -X -v ON_ERROR_STOP=1 -f "migrations/$migration" > /dev/null
+          done
+          go test -count=1 -race -v ./cmd/authorization-adapter
+          go vet ./cmd/authorization-adapter
+          go test -tags=unit -count=1 -run '^TestGatewayRoutesKeyBillingInfo' ./internal/server/routes
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/authorization-adapter-v')
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish image and record digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-authorization-adapter"
+          revision="$(git rev-parse HEAD)"
+          metadata="$RUNNER_TEMP/adapter-release.json"
+          docker buildx build --platform linux/amd64 --target authorization-adapter \
+            --tag "$image:git-$revision" \
+            --label "org.opencontainers.image.revision=$revision" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --metadata-file "$metadata" --push .
+          digest="$(jq -er '."containerimage.digest"' "$metadata")"
+          docker buildx imagetools inspect "$image@$digest"
+          printf 'Image %s@%s\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
