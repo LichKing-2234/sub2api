@@ -12,7 +12,14 @@
     <Select :model-value="filters.type" class="min-w-0 sm:w-40" :options="tOpts" @update:model-value="updateType" @change="$emit('change')" />
     <Select :model-value="filters.status" class="min-w-0 sm:w-40" :options="sOpts" @update:model-value="updateStatus" @change="$emit('change')" />
     <Select :model-value="filters.privacy_mode" class="min-w-0 sm:w-48" :options="privacyOpts" @update:model-value="updatePrivacyMode" @change="$emit('change')" />
-    <Select :model-value="filters.group" class="col-span-2 min-w-0 sm:w-40" :options="gOpts" @update:model-value="updateGroup" @change="$emit('change')" />
+    <AccountGroupFilterPopover
+      class="col-span-2 min-w-0 sm:w-40"
+      :value="groupFilterValue"
+      :groups="groups"
+      data-testid="account-table-group-filter"
+      @apply="updateGroup"
+      @change="$emit('change')"
+    />
     <AccountQuotaFilterPopover class="col-span-2 sm:col-span-1" :filters="filters" @apply="updateQuotaFilters" />
   </div>
 </template>
@@ -20,6 +27,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'; import { useI18n } from 'vue-i18n'; import Select from '@/components/common/Select.vue'; import SearchInput from '@/components/common/SearchInput.vue'
 import AccountQuotaFilterPopover from '@/components/admin/account/AccountQuotaFilterPopover.vue'
+import AccountGroupFilterPopover from '@/components/admin/account/AccountGroupFilterPopover.vue'
 import { countActiveAccountQuotaFilterRanges, emptyAccountQuotaFilterValues, type AccountQuotaFilterValues } from '@/utils/accountQuotaFilter'
 import type { AdminGroup } from '@/types'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
@@ -29,7 +37,10 @@ const updatePlatform = (value: string | number | boolean | null) => { emit('upda
 const updateType = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, type: value, ...quotaFiltersClearedUnlessOpenAIOAuth({ type: value }) }) }
 const updateStatus = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, status: value }) }
 const updatePrivacyMode = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, privacy_mode: value }) }
-const updateGroup = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, group: value }) }
+// The group filter is a comma separated list of group IDs ("ungrouped" included),
+// so one or several groups travel through the single existing query parameter.
+const groupFilterValue = computed(() => String(props.filters.group ?? ''))
+const updateGroup = (value: string) => { emit('update:filters', { ...props.filters, group: value }) }
 // 额度筛选只对 OpenAI OAuth 账号有缓存数据：启用时把平台和类型切到 OpenAI / OAuth，
 // 平台或类型改成别的值时清空额度筛选，避免列表静默变空。
 const QUOTA_FILTER_PLATFORM = 'openai'
@@ -54,10 +65,5 @@ const privacyOpts = computed(() => [
   { value: 'training_off', label: 'Privacy' },
   { value: 'training_set_cf_blocked', label: 'CF' },
   { value: 'training_set_failed', label: 'Fail' }
-])
-const gOpts = computed(() => [
-  { value: '', label: t('admin.accounts.allGroups') },
-  { value: 'ungrouped', label: t('admin.accounts.ungroupedGroup') },
-  ...(props.groups || []).map(g => ({ value: String(g.id), label: g.name }))
 ])
 </script>

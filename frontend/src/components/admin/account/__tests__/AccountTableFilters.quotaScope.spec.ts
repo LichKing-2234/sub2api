@@ -21,6 +21,12 @@ const PopoverStub = defineComponent({
   emits: ['apply'],
   template: '<div />',
 })
+const GroupFilterStub = defineComponent({
+  name: 'AccountGroupFilterPopover',
+  props: ['value', 'groups'],
+  emits: ['apply', 'change'],
+  template: '<div />',
+})
 
 const baseFilters = () => ({
   platform: '',
@@ -35,11 +41,16 @@ const mountFilters = (filters: Record<string, unknown>) =>
   mount(AccountTableFilters, {
     props: { searchQuery: '', filters },
     global: {
-      stubs: { Select: SelectStub, SearchInput: true, AccountQuotaFilterPopover: PopoverStub },
+      stubs: {
+        Select: SelectStub,
+        SearchInput: true,
+        AccountQuotaFilterPopover: PopoverStub,
+        AccountGroupFilterPopover: GroupFilterStub,
+      },
     },
   })
 
-// Select order in the template: platform, type, status, privacy, group.
+// Select order in the template: platform, type, status, privacy.
 const selectAt = (wrapper: ReturnType<typeof mountFilters>, index: number) =>
   wrapper.findAllComponents(SelectStub)[index]
 
@@ -81,5 +92,15 @@ describe('AccountTableFilters quota filter scope', () => {
 
     const [[filters]] = wrapper.emitted('update:filters') as [[Record<string, unknown>]]
     expect(filters).toMatchObject({ platform: 'openai', type: 'oauth', reset_credits_min: '1' })
+  })
+
+  it('writes a multi-group selection into the single group query parameter', async () => {
+    const wrapper = mountFilters(baseFilters())
+    wrapper.findComponent(GroupFilterStub).vm.$emit('apply', '7,9')
+    wrapper.findComponent(GroupFilterStub).vm.$emit('change')
+
+    const [[filters]] = wrapper.emitted('update:filters') as [[Record<string, unknown>]]
+    expect(filters).toMatchObject({ group: '7,9' })
+    expect(wrapper.emitted('change')).toHaveLength(1)
   })
 })

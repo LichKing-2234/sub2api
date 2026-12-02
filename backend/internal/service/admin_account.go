@@ -1355,17 +1355,13 @@ func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filte
 		return nil, nil
 	}
 
+	groupFilter, err := ParseAccountListGroupsFilterValue(filters.Group)
+	if err != nil {
+		return nil, fmt.Errorf("invalid group filter: %w", err)
+	}
 	groupID := int64(0)
-	switch strings.TrimSpace(filters.Group) {
-	case "":
-	case "ungrouped":
-		groupID = AccountListGroupUngrouped
-	default:
-		parsedGroupID, err := strconv.ParseInt(strings.TrimSpace(filters.Group), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid group filter: %w", err)
-		}
-		groupID = parsedGroupID
+	if len(groupFilter.GroupIDs) == 1 && !groupFilter.IncludeUngrouped {
+		groupID = groupFilter.GroupIDs[0]
 	}
 
 	const pageSize = 500
@@ -1375,6 +1371,9 @@ func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filte
 		return nil, fmt.Errorf("invalid quota filter: %w", err)
 	}
 	ctx = WithAccountListQuotaFilter(ctx, filters.Quota)
+	// A filtered bulk edit must update exactly the accounts the list shows, so
+	// the multi-group selection travels the same context path as the list.
+	ctx = WithAccountListGroupsFilter(ctx, groupFilter)
 
 	for {
 		accounts, total, err := s.ListAccounts(
