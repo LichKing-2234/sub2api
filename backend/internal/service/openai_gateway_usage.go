@@ -44,6 +44,10 @@ type OpenAIRecordUsageInput struct {
 	// Responses handler from stream=true + compaction_trigger. It never stores
 	// the request payload and does not replace the transport request type.
 	NativeCompactionV2 bool
+	// TurnMeta (fork-only) is the client-declared Codex turn metadata, captured by the
+	// handler only when gateway.usage_turn_meta_enabled is on. It feeds usage_turn_meta
+	// statistics and never affects billing.
+	TurnMeta *CodexTurnMeta
 	ChannelUsageFields
 }
 
@@ -486,6 +490,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	// 添加 SessionID（客户端显式会话标识；缺失/无效时保持 nil）
 	usageLog.SessionID = optionalTrimmedStringPtr(input.SessionID)
+
+	// Fork-only: record Codex turn metadata after the usage row is written, on every
+	// return path below. Best-effort, default off (gateway.usage_turn_meta_enabled).
+	if input.TurnMeta != nil && s.cfg != nil && s.cfg.Gateway.UsageTurnMetaEnabled {
+		defer recordUsageTurnMetaBestEffort(ctx, s.usageLogRepo, usageLog, input.TurnMeta)
+	}
 
 	if apiKey.GroupID != nil {
 		usageLog.GroupID = apiKey.GroupID
