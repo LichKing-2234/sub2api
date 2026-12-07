@@ -9,7 +9,8 @@
 -- so this migration takes no lock on a hot table and the billing write path is
 -- unchanged. Rows hold only IDs and client-declared enum values, never prompt
 -- content. Writes are best-effort and gated by gateway.usage_turn_meta_enabled
--- (default off); the writer deletes rows older than 90 days.
+-- (on by default; GATEWAY_USAGE_TURN_META_ENABLED=false turns it off); the
+-- writer deletes rows older than 90 days.
 --
 -- Removal is safe at any time: DROP TABLE IF EXISTS usage_turn_meta;
 SET LOCAL lock_timeout = '5s';

@@ -10,7 +10,8 @@ import (
 
 // Fork-only (LichKing-2234/sub2api): capture the client-declared Codex turn
 // metadata for usage_turn_meta. Everything here returns nil when
-// gateway.usage_turn_meta_enabled is off, so request paths are unchanged by default.
+// gateway.usage_turn_meta_enabled is off (GATEWAY_USAGE_TURN_META_ENABLED=false),
+// leaving the request paths exactly as they were.
 
 func usageTurnMetaEnabled(cfg *config.Config) bool {
 	return cfg != nil && cfg.Gateway.UsageTurnMetaEnabled

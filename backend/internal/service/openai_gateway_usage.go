@@ -492,7 +492,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	usageLog.SessionID = optionalTrimmedStringPtr(input.SessionID)
 
 	// Fork-only: record Codex turn metadata after the usage row is written, on every
-	// return path below. Best-effort, default off (gateway.usage_turn_meta_enabled).
+	// return path below. Best-effort; gated by gateway.usage_turn_meta_enabled (on by default).
 	if input.TurnMeta != nil && s.cfg != nil && s.cfg.Gateway.UsageTurnMetaEnabled {
 		defer recordUsageTurnMetaBestEffort(ctx, s.usageLogRepo, usageLog, input.TurnMeta)
 	}

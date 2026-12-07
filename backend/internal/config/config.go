@@ -1157,7 +1157,8 @@ type GatewayConfig struct {
 	// UsageTurnMetaEnabled (fork-only): record the client-declared Codex turn metadata
 	// (turn_id / thread_source / turn_trigger / request_kind from x-codex-turn-metadata)
 	// into the standalone usage_turn_meta table, for human-vs-agent request statistics.
-	// Off by default; when off nothing is parsed or written. Env: GATEWAY_USAGE_TURN_META_ENABLED.
+	// On by default: merging and deploying this change is the decision to collect.
+	// Set GATEWAY_USAGE_TURN_META_ENABLED=false to turn it off; when off nothing is parsed or written.
 	UsageTurnMetaEnabled bool `mapstructure:"usage_turn_meta_enabled"`
 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。
@@ -2600,7 +2601,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.disable_codex_identity_enforcement", false)
 	viper.SetDefault("gateway.disable_codex_originator_normalization", false)
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
-	viper.SetDefault("gateway.usage_turn_meta_enabled", false)
+	viper.SetDefault("gateway.usage_turn_meta_enabled", true)
 	viper.SetDefault("gateway.openai_passthrough_allow_timeout_headers", false)
 	viper.SetDefault("gateway.openai_compact_model", "gpt-5.5")
 	viper.SetDefault("gateway.live.max_session_duration_seconds", 3600)
