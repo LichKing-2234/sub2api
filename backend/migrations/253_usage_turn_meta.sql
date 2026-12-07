@@ -16,16 +16,21 @@
 SET LOCAL lock_timeout = '5s';
 
 CREATE TABLE IF NOT EXISTS usage_turn_meta (
-    id            BIGSERIAL    PRIMARY KEY,
-    request_id    TEXT         NOT NULL DEFAULT '',
-    user_id       BIGINT       NOT NULL,
-    api_key_id    BIGINT       NOT NULL,
-    session_id    VARCHAR(255),
-    turn_id       VARCHAR(64)  NOT NULL,
-    thread_source VARCHAR(64),
-    turn_trigger  VARCHAR(64),
-    request_kind  VARCHAR(64),
-    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    id               BIGSERIAL    PRIMARY KEY,
+    request_id       TEXT         NOT NULL DEFAULT '',
+    user_id          BIGINT       NOT NULL,
+    api_key_id       BIGINT       NOT NULL,
+    session_id       VARCHAR(255),
+    turn_id          VARCHAR(64)  NOT NULL,
+    thread_source    VARCHAR(64),
+    turn_trigger     VARCHAR(64),
+    request_kind     VARCHAR(64),
+    -- Written by Codex itself: a sub-agent has its own thread_id but shares the
+    -- parent's session_id, and carries parent_thread_id plus subagent_kind.
+    thread_id        VARCHAR(64),
+    parent_thread_id VARCHAR(64),
+    subagent_kind    VARCHAR(64),
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_turn_meta_created_at

@@ -34,8 +34,8 @@ var (
 )
 
 const (
-	usageTurnMetaInsertColumns = 9
-	usageTurnMetaInsertPrefix  = "INSERT INTO usage_turn_meta (request_id, user_id, api_key_id, session_id, turn_id, thread_source, turn_trigger, request_kind, created_at) VALUES "
+	usageTurnMetaInsertColumns = 12
+	usageTurnMetaInsertPrefix  = "INSERT INTO usage_turn_meta (request_id, user_id, api_key_id, session_id, turn_id, thread_source, turn_trigger, request_kind, thread_id, parent_thread_id, subagent_kind, created_at) VALUES "
 	usageTurnMetaCleanupSQL    = "DELETE FROM usage_turn_meta WHERE id IN (SELECT id FROM usage_turn_meta WHERE created_at < $1 LIMIT $2)"
 )
 
@@ -148,7 +148,8 @@ func buildUsageTurnMetaInsert(batch []*service.UsageTurnMeta) (string, []any) {
 		}
 		args = append(args,
 			m.RequestID, m.UserID, m.APIKeyID, nullString(m.SessionID), m.TurnID,
-			nullString(m.ThreadSource), nullString(m.TurnTrigger), nullString(m.RequestKind), createdAt,
+			nullString(m.ThreadSource), nullString(m.TurnTrigger), nullString(m.RequestKind),
+			nullString(m.ThreadID), nullString(m.ParentThreadID), nullString(m.SubagentKind), createdAt,
 		)
 	}
 	return b.String(), args

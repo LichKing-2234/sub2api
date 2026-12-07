@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testCodexTurnMetadata = `{"turn_id":"01a2-turn","session_id":"01a2-sess","thread_source":"user","turn_trigger":"composer","request_kind":"turn","installation_id":"ignored"}`
+const testCodexTurnMetadata = `{"turn_id":"01a2-turn","session_id":"01a2-sess","thread_id":"01a2-child","parent_thread_id":"01a2-sess","subagent_kind":"thread_spawn","thread_source":"subagent","turn_trigger":"composer","request_kind":"turn","installation_id":"ignored"}`
 
 func codexBodyWithTurnMetadata(raw string) []byte {
 	body, err := json.Marshal(map[string]any{
@@ -33,7 +33,8 @@ func TestExtractCodexTurnMetaReadsBodyClientMetadata(t *testing.T) {
 
 	require.Equal(t, &CodexTurnMeta{
 		TurnID: "01a2-turn", SessionID: "01a2-sess",
-		ThreadSource: "user", TurnTrigger: "composer", RequestKind: "turn",
+		ThreadSource: "subagent", TurnTrigger: "composer", RequestKind: "turn",
+		ThreadID: "01a2-child", ParentThreadID: "01a2-sess", SubagentKind: "thread_spawn",
 	}, meta, "the per-request body must win over the header")
 }
 
@@ -106,7 +107,8 @@ func TestRecordUsageTurnMetaBestEffortBuildsRow(t *testing.T) {
 	usageSession := "usage-session"
 	createdAt := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	usageLog := &UsageLog{RequestID: "req-1", UserID: 7, APIKeyID: 9, SessionID: &usageSession, CreatedAt: createdAt}
-	meta := &CodexTurnMeta{TurnID: "t-1", SessionID: "meta-session", ThreadSource: "user", TurnTrigger: "composer"}
+	meta := &CodexTurnMeta{TurnID: "t-1", SessionID: "meta-session", ThreadSource: "user", TurnTrigger: "composer",
+		ThreadID: "thread-1", SubagentKind: "thread_spawn"}
 
 	recordUsageTurnMetaBestEffort(context.Background(), repo, usageLog, meta)
 
@@ -120,6 +122,9 @@ func TestRecordUsageTurnMetaBestEffortBuildsRow(t *testing.T) {
 	require.Equal(t, "user", *row.ThreadSource)
 	require.Equal(t, "composer", *row.TurnTrigger)
 	require.Nil(t, row.RequestKind)
+	require.Equal(t, "thread-1", *row.ThreadID)
+	require.Nil(t, row.ParentThreadID)
+	require.Equal(t, "thread_spawn", *row.SubagentKind)
 	require.Equal(t, createdAt, row.CreatedAt)
 }
 

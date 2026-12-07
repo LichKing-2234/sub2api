@@ -16,9 +16,11 @@ import (
 
 func turnMetaRow(turnID string) *service.UsageTurnMeta {
 	session, source, trigger := "sess-1", "user", "composer"
+	thread, parent, kind := "thread-"+turnID, "sess-1", "thread_spawn"
 	return &service.UsageTurnMeta{
 		RequestID: "req-" + turnID, UserID: 7, APIKeyID: 9, SessionID: &session,
 		TurnID: turnID, ThreadSource: &source, TurnTrigger: &trigger,
+		ThreadID: &thread, ParentThreadID: &parent, SubagentKind: &kind,
 		CreatedAt: time.Unix(1700000000, 0).UTC(),
 	}
 }
@@ -27,8 +29,8 @@ func TestBuildUsageTurnMetaInsertNumbersPlaceholders(t *testing.T) {
 	query, args := buildUsageTurnMetaInsert([]*service.UsageTurnMeta{turnMetaRow("a"), turnMetaRow("b")})
 
 	require.True(t, strings.HasPrefix(query, usageTurnMetaInsertPrefix))
-	require.Contains(t, query, "($1, $2, $3, $4, $5, $6, $7, $8, $9), ($10, $11, $12, $13, $14, $15, $16, $17, $18)")
-	require.Len(t, args, 18)
+	require.Contains(t, query, "($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12), ($13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)")
+	require.Len(t, args, 24)
 	require.Equal(t, "req-a", args[0])
 	require.Equal(t, sql.NullString{String: "sess-1", Valid: true}, args[3])
 	require.Equal(t, sql.NullString{}, args[7], "request_kind is NULL when absent")
@@ -42,7 +44,8 @@ func TestUsageTurnMetaWriterFlushInsertsBatch(t *testing.T) {
 	w := newUsageTurnMetaWriter(db)
 
 	mock.ExpectExec(regexp.QuoteMeta(usageTurnMetaInsertPrefix)).
-		WithArgs("req-a", int64(7), int64(9), "sess-1", "a", "user", "composer", nil, sqlmock.AnyArg()).
+		WithArgs("req-a", int64(7), int64(9), "sess-1", "a", "user", "composer", nil,
+			"thread-a", "sess-1", "thread_spawn", sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	w.flush([]*service.UsageTurnMeta{turnMetaRow("a")})
 

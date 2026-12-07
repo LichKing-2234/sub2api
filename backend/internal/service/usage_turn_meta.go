@@ -35,19 +35,28 @@ type CodexTurnMeta struct {
 	ThreadSource string
 	TurnTrigger  string
 	RequestKind  string
+	// ThreadID, ParentThreadID and SubagentKind are written by Codex itself when it
+	// spawns sub-agents: a sub-agent has its own thread_id but shares the parent's
+	// session_id, and carries parent_thread_id plus subagent_kind (e.g. thread_spawn).
+	ThreadID       string
+	ParentThreadID string
+	SubagentKind   string
 }
 
 // UsageTurnMeta is one usage_turn_meta row.
 type UsageTurnMeta struct {
-	RequestID    string
-	UserID       int64
-	APIKeyID     int64
-	SessionID    *string
-	TurnID       string
-	ThreadSource *string
-	TurnTrigger  *string
-	RequestKind  *string
-	CreatedAt    time.Time
+	RequestID      string
+	UserID         int64
+	APIKeyID       int64
+	SessionID      *string
+	TurnID         string
+	ThreadSource   *string
+	TurnTrigger    *string
+	RequestKind    *string
+	ThreadID       *string
+	ParentThreadID *string
+	SubagentKind   *string
+	CreatedAt      time.Time
 }
 
 // UsageTurnMetaRecorder is implemented by the usage log repository. It is an
@@ -92,11 +101,14 @@ func parseCodexTurnMetaRaw(raw string) *CodexTurnMeta {
 		return nil
 	}
 	return &CodexTurnMeta{
-		TurnID:       turnID,
-		SessionID:    sanitizeSessionID(doc.Get("session_id").String()),
-		ThreadSource: sanitizeCodexTurnToken(doc.Get("thread_source").String()),
-		TurnTrigger:  sanitizeCodexTurnToken(doc.Get("turn_trigger").String()),
-		RequestKind:  sanitizeCodexTurnToken(doc.Get("request_kind").String()),
+		TurnID:         turnID,
+		SessionID:      sanitizeSessionID(doc.Get("session_id").String()),
+		ThreadSource:   sanitizeCodexTurnToken(doc.Get("thread_source").String()),
+		TurnTrigger:    sanitizeCodexTurnToken(doc.Get("turn_trigger").String()),
+		RequestKind:    sanitizeCodexTurnToken(doc.Get("request_kind").String()),
+		ThreadID:       sanitizeCodexTurnToken(doc.Get("thread_id").String()),
+		ParentThreadID: sanitizeCodexTurnToken(doc.Get("parent_thread_id").String()),
+		SubagentKind:   sanitizeCodexTurnToken(doc.Get("subagent_kind").String()),
 	}
 }
 
@@ -147,14 +159,17 @@ func recordUsageTurnMetaBestEffort(ctx context.Context, repo UsageLogRepository,
 		createdAt = time.Now()
 	}
 	recorder.RecordUsageTurnMetaBestEffort(ctx, &UsageTurnMeta{
-		RequestID:    usageLog.RequestID,
-		UserID:       usageLog.UserID,
-		APIKeyID:     usageLog.APIKeyID,
-		SessionID:    sessionID,
-		TurnID:       meta.TurnID,
-		ThreadSource: optionalTrimmedStringPtr(meta.ThreadSource),
-		TurnTrigger:  optionalTrimmedStringPtr(meta.TurnTrigger),
-		RequestKind:  optionalTrimmedStringPtr(meta.RequestKind),
-		CreatedAt:    createdAt,
+		RequestID:      usageLog.RequestID,
+		UserID:         usageLog.UserID,
+		APIKeyID:       usageLog.APIKeyID,
+		SessionID:      sessionID,
+		TurnID:         meta.TurnID,
+		ThreadSource:   optionalTrimmedStringPtr(meta.ThreadSource),
+		TurnTrigger:    optionalTrimmedStringPtr(meta.TurnTrigger),
+		RequestKind:    optionalTrimmedStringPtr(meta.RequestKind),
+		ThreadID:       optionalTrimmedStringPtr(meta.ThreadID),
+		ParentThreadID: optionalTrimmedStringPtr(meta.ParentThreadID),
+		SubagentKind:   optionalTrimmedStringPtr(meta.SubagentKind),
+		CreatedAt:      createdAt,
 	})
 }
