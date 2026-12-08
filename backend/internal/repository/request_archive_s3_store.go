@@ -18,6 +18,11 @@ type RequestArchiveS3Store struct {
 	bucket string
 }
 
+// The archive is attached without wire: the store factory registers itself here.
+func init() {
+	service.RegisterRequestArchiveStoreFactory(NewRequestArchiveStoreFactory())
+}
+
 // NewRequestArchiveStoreFactory returns the factory the request archive uses to
 // build its S3 client from the resolved configuration.
 func NewRequestArchiveStoreFactory() service.RequestArchiveStoreFactory {

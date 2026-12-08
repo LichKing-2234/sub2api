@@ -69,7 +69,6 @@ type Handlers struct {
 	ModelPlaza       *ModelPlazaHandler
 	AsyncImage       *AsyncImageHandler
 	BatchImage       *BatchImageHandler
-	RequestArchive   *RequestArchiveHandler // fork-only: request archive capture + settings
 }
 
 // BuildInfo contains build-time information

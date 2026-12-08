@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -17,9 +15,10 @@ import (
 
 // Fork-only (LichKing-2234/sub2api): request archive capture and admin settings.
 //
-// Middleware is mounted last in every gateway chain, after auth and after the
-// body has been read by the earlier middlewares, so it sees the body exactly as
-// the client sent it (before any handler rewrites) and knows the user and key.
+// Middleware is one engine-level middleware (see routes/request_archive.go). It
+// runs before the route chain, records the body bytes while the gateway reads
+// them, and after the chain keeps only requests that an API key authenticated,
+// i.e. gateway requests. Panel APIs under /api/v1/ are skipped up front.
 // Responses WebSocket turns are archived per frame via requestArchiveWSTurn.
 
 const requestArchiveWSContextKey = "fork_request_archive_ws"
@@ -29,73 +28,52 @@ type RequestArchiveHandler struct {
 	svc *service.RequestArchiveService
 }
 
-// NewRequestArchiveHandler is the wire provider.
+// NewRequestArchiveHandler wraps the archive service; nil is allowed (no-op).
 func NewRequestArchiveHandler(svc *service.RequestArchiveService) *RequestArchiveHandler {
 	return &RequestArchiveHandler{svc: svc}
 }
 
-// Middleware archives the request of the chain it ends. A nil handler is a no-op.
+// Middleware is the engine-level capture middleware.
 func (h *RequestArchiveHandler) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) { h.around(c, c.Next) }
 }
 
-// Wrap archives one route handler; used where the middleware chain is pinned.
-func (h *RequestArchiveHandler) Wrap(next gin.HandlerFunc) gin.HandlerFunc {
-	return func(c *gin.Context) { h.around(c, func() { next(c) }) }
-}
-
-// WrapRoute wraps a route handler only when the route can carry an archivable
-// request (POST/PUT/PATCH, or the Responses WebSocket GET); other routes are
-// returned unchanged.
-func (h *RequestArchiveHandler) WrapRoute(method, path string, next gin.HandlerFunc) gin.HandlerFunc {
-	if requestArchiveMethodHasBody(method) || (method == http.MethodGet && strings.HasSuffix(path, "/responses")) {
-		return h.Wrap(next)
-	}
-	return next
-}
-
 func (h *RequestArchiveHandler) around(c *gin.Context, next func()) {
-	if h == nil || h.svc == nil || c == nil || c.Request == nil || !h.svc.Active() || c.IsAborted() {
+	req := c.Request
+	if h == nil || h.svc == nil || req == nil || req.URL == nil || !h.svc.Active() ||
+		strings.HasPrefix(req.URL.Path, "/api/v1/") {
 		next()
 		return
 	}
 	started := time.Now()
-	if requestArchiveIsWebSocketUpgrade(c.Request) {
-		c.Set(requestArchiveWSContextKey, h.newWSState(c))
+	if requestArchiveIsWebSocketUpgrade(req) {
+		c.Set(requestArchiveWSContextKey, &requestArchiveWSState{svc: h.svc, header: req.Header.Clone(), seen: map[int]struct{}{}})
 		next()
 		return
 	}
-	// Only requests that can carry a body are archived (GET /models and the like are not).
-	if !requestArchiveMethodHasBody(c.Request.Method) {
+	if !requestArchiveMethodHasBody(req.Method) {
 		next()
 		return
 	}
-
-	var body []byte
-	if c.Request.Body != nil && c.Request.Body != http.NoBody {
-		read, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
-		if err != nil {
-			// Same handling as the other body-reading gateway middlewares.
-			if middleware2.RejectRequestBodyReadError(c, "handler.request_archive", err) {
-				return
-			}
-			middleware2.AbortWithRequestBodyReadFailure(c, "handler.request_archive", err)
+	capture := h.svc.CaptureBody(req.Body, req.ContentLength)
+	if capture == nil {
+		next()
+		return
+	}
+	header := req.Header.Clone()
+	path, query := req.URL.Path, req.URL.RawQuery
+	req.Body = capture
+	defer func() {
+		if _, ok := middleware2.GetAPIKeyFromContext(c); !ok {
+			capture.Discard() // not a gateway request (or rejected before auth)
 			return
 		}
-		requestmodel.ResetRequestBody(c.Request, read)
-		body = read
-	}
-
-	rec := h.svc.Begin(body)
-	if rec == nil {
-		next()
-		return
-	}
-	requestArchiveFillMeta(rec, c, "http")
-	rec.SetHeader(c.Request.Header, true)
-	defer func() {
+		rec := capture.Record(started)
+		requestArchiveFillMeta(rec, c, "http")
+		rec.Path, rec.Query = path, query
 		rec.Status = c.Writer.Status()
 		rec.DurationMs = time.Since(started).Milliseconds()
+		rec.SetHeader(header, true)
 		h.svc.Submit(rec)
 	}()
 	next()
@@ -146,17 +124,13 @@ func requestArchiveIsWebSocketUpgrade(r *http.Request) bool {
 // requestArchiveWSState archives the frames of one Responses WebSocket connection.
 type requestArchiveWSState struct {
 	svc    *service.RequestArchiveService
-	base   service.RequestArchiveRecord
 	header http.Header
+
+	metaOnce sync.Once
+	base     service.RequestArchiveRecord
 
 	mu   sync.Mutex
 	seen map[int]struct{}
-}
-
-func (h *RequestArchiveHandler) newWSState(c *gin.Context) *requestArchiveWSState {
-	st := &requestArchiveWSState{svc: h.svc, header: c.Request.Header.Clone(), seen: map[int]struct{}{}}
-	requestArchiveFillMeta(&st.base, c, "ws")
-	return st
 }
 
 // requestArchiveWSTurn archives one turn frame of a Responses WebSocket
@@ -171,6 +145,11 @@ func requestArchiveWSTurn(c *gin.Context, turn int, payload []byte) {
 	}
 	st, _ := v.(*requestArchiveWSState)
 	if st == nil {
+		return
+	}
+	// Auth has run by the time frames arrive, so the key is known now.
+	st.metaOnce.Do(func() { requestArchiveFillMeta(&st.base, c, "ws") })
+	if st.base.APIKeyID == 0 {
 		return
 	}
 	st.mu.Lock()

@@ -43,7 +43,6 @@ func RegisterKiroNativeRoutes(
 	group.Use(handler.OpsErrorLoggerMiddleware(opsService))
 	group.Use(handler.InboundEndpointMiddleware())
 	group.Use(gin.HandlerFunc(apiKeyAuth))
-	group.Use(h.RequestArchive.Middleware()) // fork-only: request archive
 	group.POST("", h.Gateway.KiroNative)
 	// The Kiro client always posts to its configured endpoint root (with
 	// optional query string); "/" and deeper suffixes are both matched here.

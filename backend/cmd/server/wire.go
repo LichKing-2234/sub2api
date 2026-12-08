@@ -133,7 +133,6 @@ func provideCleanup(
 	auditLog *service.AuditLogService,
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
-	requestArchive *service.RequestArchiveService,
 	pluginManager *service.PluginManager,
 ) func() {
 	return func() {
@@ -163,11 +162,6 @@ func provideCleanup(
 				if pluginManager != nil {
 					pluginManager.Stop()
 				}
-				return nil
-			}},
-			// Fork-only: flush queued request archive objects before exit.
-			{"RequestArchiveService", func() error {
-				requestArchive.Stop()
 				return nil
 			}},
 			{"OpenAIQuotaAutoResetService", func() error {

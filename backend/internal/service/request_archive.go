@@ -168,6 +168,7 @@ type RequestArchiveService struct {
 	stopOnce   sync.Once
 	stopCh     chan struct{}
 	stopped    atomic.Bool
+	draining   atomic.Bool // process is shutting down: flush every batch within a second
 	encoders   sync.WaitGroup
 	uploaders  sync.WaitGroup
 	background sync.WaitGroup
@@ -240,13 +241,6 @@ func NewRequestArchiveService(settingRepo SettingRepository, encryptor SecretEnc
 		uploads:     make(chan *requestArchiveObject, requestArchiveUploadQueueLen),
 		stopCh:      make(chan struct{}),
 	}
-}
-
-// ProvideRequestArchiveService is the wire provider: it builds and starts the service.
-func ProvideRequestArchiveService(settingRepo SettingRepository, encryptor SecretEncryptor, backup *BackupService, factory RequestArchiveStoreFactory) *RequestArchiveService {
-	svc := NewRequestArchiveService(settingRepo, encryptor, backup, factory)
-	svc.Start()
-	return svc
 }
 
 // Start resolves the settings and starts the background workers (idempotent).
@@ -451,7 +445,7 @@ func (s *RequestArchiveService) encodeLoop() {
 		batch *requestArchiveBatch
 		line  bytes.Buffer
 	)
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	flush := func() {
@@ -496,7 +490,7 @@ func (s *RequestArchiveService) encodeLoop() {
 		case rec := <-s.records:
 			encode(rec)
 		case <-ticker.C:
-			if batch != nil && s.now().Sub(batch.opened) >= requestArchiveBatchMaxAge {
+			if batch != nil && (s.draining.Load() || s.now().Sub(batch.opened) >= requestArchiveBatchMaxAge) {
 				flush()
 			}
 		case <-s.stopCh:
@@ -561,11 +555,20 @@ func encodeRequestArchiveLine(rec *RequestArchiveRecord, dst *bytes.Buffer) erro
 	if rec.headerTurnMeta {
 		turnHeader = rec.header
 	}
-	rec.Turn = ExtractCodexTurnMeta(turnHeader, rec.body)
+	body := rec.body
+	if encoding := rec.header.Get("Content-Encoding"); encoding != "" && len(body) > 0 {
+		// Captured before the gateway decodes it; undecodable bodies stay raw (base64).
+		decoded, ok := decodeRequestArchiveBody(body, encoding)
+		if ok {
+			body = decoded
+		} else {
+			rec.ContentType = "application/octet-stream"
+		}
+	}
+	rec.Turn = ExtractCodexTurnMeta(turnHeader, body)
 
 	var bodyKey string
 	var bodyValue []byte
-	body := rec.body
 	if len(body) > 0 {
 		switch {
 		case requestArchiveLooksJSON(body) && gjson.ValidBytes(body):

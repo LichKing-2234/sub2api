@@ -4,6 +4,7 @@ package handler
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -103,25 +104,37 @@ func newTestRequestArchive(t *testing.T) (*RequestArchiveHandler, *service.Reque
 	return NewRequestArchiveHandler(svc), svc, store
 }
 
-func TestRequestArchiveMiddlewareArchivesOriginalBodyAndKey(t *testing.T) {
+// newArchiveRouter mirrors production order: archive (engine level) first, then
+// the route chain's API key auth, then the handler reading the body.
+func newArchiveRouter(h *RequestArchiveHandler) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	h, svc, store := newTestRequestArchive(t)
-	groupID := int64(3)
 	router := gin.New()
-	router.Use(func(c *gin.Context) {
+	router.Use(h.Middleware())
+	groupID := int64(3)
+	authed := router.Group("", func(c *gin.Context) {
 		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 11, UserID: 22, GroupID: &groupID,
 			Group: &service.Group{Platform: "openai"}})
 		c.Next()
 	})
-	router.Use(h.Middleware())
-	var handlerSaw string
-	router.POST("/v1/responses", func(c *gin.Context) {
-		body, _ := io.ReadAll(c.Request.Body)
-		handlerSaw = string(body)
-		c.Request.Header.Set("Authorization", "rewritten-by-handler")
+	readBody := func(c *gin.Context) {
+		_, _ = io.ReadAll(c.Request.Body)
 		c.Status(http.StatusAccepted)
+	}
+	authed.POST("/v1/responses", readBody)
+	authed.GET("/v1/responses", func(c *gin.Context) {
+		requestArchiveWSTurn(c, 1, []byte(`{"type":"response.create","model":"gpt-5"}`))
+		requestArchiveWSTurn(c, 1, []byte(`{"type":"response.create","model":"duplicate"}`))
+		requestArchiveWSTurn(c, 2, []byte(`{"type":"response.create","model":"gpt-5","input":[]}`))
+		c.Status(http.StatusOK)
 	})
-	router.GET("/v1/models", func(c *gin.Context) { c.Status(http.StatusOK) })
+	router.POST("/v1/unauthenticated", readBody)
+	router.POST("/api/v1/admin/thing", readBody)
+	return router
+}
+
+func TestRequestArchiveCapturesGatewayBodyAsSent(t *testing.T) {
+	h, svc, store := newTestRequestArchive(t)
+	router := newArchiveRouter(h)
 
 	body := `{"model":"gpt-5","input":"hello","client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"t-1\",\"turn_trigger\":\"composer\"}"}}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses?alt=sse", strings.NewReader(body))
@@ -131,13 +144,14 @@ func TestRequestArchiveMiddlewareArchivesOriginalBodyAndKey(t *testing.T) {
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusAccepted, rec.Code)
-	require.Equal(t, body, handlerSaw, "the handler still reads the full body")
 
-	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	// Not archived: no API key on the request, or a panel API.
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/unauthenticated", strings.NewReader(`{"a":1}`)))
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/admin/thing", strings.NewReader(`{"a":1}`)))
 
 	svc.Stop()
 	records := store.records(t)
-	require.Len(t, records, 1, "GET /v1/models carries no body and is not archived")
+	require.Len(t, records, 1)
 	got := records[0]
 	require.Equal(t, "http", got["transport"])
 	require.Equal(t, "/v1/responses", got["path"])
@@ -150,21 +164,34 @@ func TestRequestArchiveMiddlewareArchivesOriginalBodyAndKey(t *testing.T) {
 	require.Equal(t, true, got["codex_client"])
 	require.Equal(t, "t-1", got["turn"].(map[string]any)["turn_id"])
 	require.Equal(t, "gpt-5", got["body"].(map[string]any)["model"])
-	auth := got["headers"].(map[string]any)["Authorization"].([]any)
-	require.Equal(t, "[REDACTED]", auth[0], "headers are captured before the handler and redacted")
+	require.Equal(t, "[REDACTED]", got["headers"].(map[string]any)["Authorization"].([]any)[0])
+	require.Zero(t, svc.Status().ReservedBytes, "discarded captures release their budget")
+}
+
+func TestRequestArchiveDecodesCompressedBody(t *testing.T) {
+	h, svc, store := newTestRequestArchive(t)
+	router := newArchiveRouter(h)
+
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte(`{"model":"gpt-5","input":"compressed"}`))
+	require.NoError(t, zw.Close())
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(gz.Bytes()))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	router.ServeHTTP(httptest.NewRecorder(), req)
+
+	svc.Stop()
+	records := store.records(t)
+	require.Len(t, records, 1)
+	require.Equal(t, "json", records[0]["body_encoding"])
+	require.Equal(t, "compressed", records[0]["body"].(map[string]any)["input"])
+	require.EqualValues(t, gz.Len(), records[0]["body_bytes"], "body_bytes is the size on the wire")
 }
 
 func TestRequestArchiveWSTurnFirstCaptureWins(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	h, svc, store := newTestRequestArchive(t)
-	router := gin.New()
-	router.Use(h.Middleware())
-	router.GET("/v1/responses", func(c *gin.Context) {
-		requestArchiveWSTurn(c, 1, []byte(`{"type":"response.create","model":"gpt-5"}`))
-		requestArchiveWSTurn(c, 1, []byte(`{"type":"response.create","model":"duplicate"}`))
-		requestArchiveWSTurn(c, 2, []byte(`{"type":"response.create","model":"gpt-5","input":[]}`))
-		c.Status(http.StatusOK)
-	})
+	router := newArchiveRouter(h)
 	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Connection", "Upgrade")
@@ -176,6 +203,7 @@ func TestRequestArchiveWSTurnFirstCaptureWins(t *testing.T) {
 	turns := map[float64]string{}
 	for _, rec := range records {
 		require.Equal(t, "ws", rec["transport"])
+		require.EqualValues(t, 11, rec["api_key_id"])
 		turns[rec["ws_turn"].(float64)] = rec["body"].(map[string]any)["model"].(string)
 	}
 	require.Equal(t, map[float64]string{1: "gpt-5", 2: "gpt-5"}, turns)
@@ -185,7 +213,8 @@ func TestRequestArchiveNilHandlerIsNoop(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var h *RequestArchiveHandler
 	router := gin.New()
-	router.POST("/x", h.Wrap(func(c *gin.Context) { c.Status(http.StatusNoContent) }))
+	router.Use(h.Middleware())
+	router.POST("/x", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x", strings.NewReader("{}")))
 	require.Equal(t, http.StatusNoContent, rec.Code)
