@@ -63,24 +63,39 @@ func (s *BackupService) RequestArchive() *RequestArchiveService {
 			return factory(ctx, cfg)
 		})
 		svc.Start()
-		svc.drainOnShutdownSignal()
+		svc.drainOnShutdownSignal(s)
 		requestArchiveInstance = svc
 	})
 	return requestArchiveInstance
 }
 
-// drainOnShutdownSignal flushes every open batch within a second once the
-// process receives SIGTERM/SIGINT, while the server finishes in-flight requests.
-func (s *RequestArchiveService) drainOnShutdownSignal() {
+// requestArchiveDrainDelay lets in-flight requests finish (the HTTP server allows
+// them 5 s on shutdown) before the final flush.
+const requestArchiveDrainDelay = 4 * time.Second
+
+// drainOnShutdownSignal uploads what is queued once the process receives
+// SIGTERM/SIGINT. It holds the backup service's WaitGroup, which the existing
+// shutdown cleanup (BackupService.Stop) already waits on, so the process does not
+// exit before the final upload. Bounded by requestArchiveDrainDelay plus
+// requestArchiveStopTimeout, well inside the cleanup's 10 s budget after the
+// server's 5 s shutdown.
+func (s *RequestArchiveService) drainOnShutdownSignal(backup *BackupService) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
+		defer signal.Stop(ch)
 		select {
 		case <-ch:
-			s.draining.Store(true)
 		case <-s.stopCh:
+			return
 		}
-		signal.Stop(ch)
+		if backup != nil {
+			backup.wg.Add(1)
+			defer backup.wg.Done()
+		}
+		s.draining.Store(true) // encoders flush every second from now on
+		time.Sleep(requestArchiveDrainDelay)
+		s.Stop()
 	}()
 }
 
