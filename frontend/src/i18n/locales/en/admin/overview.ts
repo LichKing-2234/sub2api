@@ -116,6 +116,23 @@ export default {
         presignExpiryHours: 'Presigned link TTL (hours)',
         saved: 'Async image object storage saved'
       },
+      requestArchive: {
+        title: 'Request archive',
+        description: 'Uploads every gateway request (headers and full body, credentials redacted) to object storage as zstd JSON Lines for offline analysis. Shares the S3 client with backups and takes effect on save — no restart needed.',
+        enabled: 'Archive requests',
+        reuseBackupS3: 'Reuse the backup S3 configuration above (different bucket/prefix only)',
+        bucket: 'Bucket',
+        bucketInherited: 'Leave empty to use the backup bucket',
+        prefix: 'Key prefix',
+        retentionDays: 'Retention (days, 0 keeps forever)',
+        statusActive: 'Archiving',
+        statusInactive: 'Not archiving',
+        statusCounts: '{records} requests in {objects} objects ({size}) uploaded since start',
+        statusDropped: '{count} requests dropped (busy or upload failed)',
+        lastUpload: 'Last upload: {time}',
+        lastError: 'Last error: {error}',
+        saved: 'Request archive settings saved'
+      },
       schedule: {
         title: 'Scheduled Backup',
         description: 'Configure automatic scheduled backups',

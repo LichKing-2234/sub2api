@@ -116,6 +116,23 @@ export default {
         presignExpiryHours: '预签名链接有效期（小时）',
         saved: '异步生图对象存储配置已保存'
       },
+      requestArchive: {
+        title: '请求归档',
+        description: '开启后，每个网关请求（请求头和完整请求体，凭据已脱敏）以 zstd 压缩的 JSON Lines 上传到对象存储，供离线分析。与备份共用同一套 S3 客户端，保存后立即生效，无需重启。',
+        enabled: '归档请求',
+        reuseBackupS3: '复用上方备份的 S3 配置（只用不同的存储桶/前缀）',
+        bucket: '存储桶',
+        bucketInherited: '留空则沿用备份存储桶',
+        prefix: 'Key 前缀',
+        retentionDays: '保留天数（0 表示永久保留）',
+        statusActive: '正在归档',
+        statusInactive: '未在归档',
+        statusCounts: '启动以来已上传 {records} 个请求，{objects} 个对象（{size}）',
+        statusDropped: '{count} 个请求未归档（繁忙或上传失败）',
+        lastUpload: '最近上传：{time}',
+        lastError: '最近错误：{error}',
+        saved: '请求归档配置已保存'
+      },
       schedule: {
         title: '定时备份',
         description: '配置自动定时备份',
