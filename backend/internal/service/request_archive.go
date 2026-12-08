@@ -472,8 +472,9 @@ func (s *RequestArchiveService) encodeLoop() {
 			zw.Reset(batch.buf)
 		}
 		line.Reset()
-		if err := encodeRequestArchiveLine(rec, &line); err != nil {
+		if err := safeEncodeRequestArchiveLine(rec, &line); err != nil {
 			s.stats.encodeErrors.Add(1)
+			s.warn("request_archive.encode_failed; request not archived", err)
 			return
 		}
 		if _, err := zw.Write(line.Bytes()); err != nil {
@@ -527,6 +528,18 @@ func (s *RequestArchiveService) queueObject(batch *requestArchiveBatch) {
 		s.stats.droppedUpload.Add(int64(obj.records))
 		s.warn("request_archive.upload_queue_full; archive object dropped", nil, zap.Int("records", obj.records))
 	}
+}
+
+// safeEncodeRequestArchiveLine turns a panic on unexpected input into an error:
+// the encoder runs in a background goroutine, where a panic would end the process.
+func safeEncodeRequestArchiveLine(rec *RequestArchiveRecord, dst *bytes.Buffer) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			dst.Reset()
+			err = fmt.Errorf("encode panic: %v", r)
+		}
+	}()
+	return encodeRequestArchiveLine(rec, dst)
 }
 
 // encodeRequestArchiveLine writes one record as a JSON line. Credentials are
@@ -635,8 +648,19 @@ func requestArchiveIsTextual(contentType string) bool {
 func (s *RequestArchiveService) uploadLoop() {
 	defer s.uploaders.Done()
 	for obj := range s.uploads {
-		s.uploadObject(obj)
+		s.safeUpload(obj)
 	}
+}
+
+// safeUpload keeps a panic in the S3 client from ending the process.
+func (s *RequestArchiveService) safeUpload(obj *requestArchiveObject) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.stats.droppedUpload.Add(int64(obj.records))
+			s.setLastError(fmt.Errorf("upload panic: %v", r))
+		}
+	}()
+	s.uploadObject(obj)
 }
 
 func (s *RequestArchiveService) uploadObject(obj *requestArchiveObject) {
@@ -678,13 +702,22 @@ func (s *RequestArchiveService) refreshLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			s.Refresh(ctx)
-			cancel()
+			s.safeRefresh()
 		case <-s.stopCh:
 			return
 		}
 	}
+}
+
+func (s *RequestArchiveService) safeRefresh() {
+	defer func() {
+		if r := recover(); r != nil {
+			s.setLastError(fmt.Errorf("refresh panic: %v", r))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.Refresh(ctx)
 }
 
 func (s *RequestArchiveService) janitorLoop() {
@@ -694,16 +727,25 @@ func (s *RequestArchiveService) janitorLoop() {
 	for {
 		select {
 		case <-timer.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-			if _, err := s.CleanupExpired(ctx); err != nil {
-				s.setLastError(err)
-				s.warn("request_archive.cleanup_failed", err)
-			}
-			cancel()
+			s.runCleanup()
 			timer.Reset(requestArchiveJanitorInterval)
 		case <-s.stopCh:
 			return
 		}
+	}
+}
+
+func (s *RequestArchiveService) runCleanup() {
+	defer func() {
+		if r := recover(); r != nil {
+			s.setLastError(fmt.Errorf("cleanup panic: %v", r))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	if _, err := s.CleanupExpired(ctx); err != nil {
+		s.setLastError(err)
+		s.warn("request_archive.cleanup_failed", err)
 	}
 }
 

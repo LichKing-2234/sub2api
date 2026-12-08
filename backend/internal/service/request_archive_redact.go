@@ -2,11 +2,8 @@ package service
 
 import (
 	"bytes"
-	"encoding/json"
 	"net/http"
 	"net/url"
-	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -14,116 +11,68 @@ import (
 //
 // The archive keeps full requests, so redaction targets credentials only: known
 // API key / token formats, private key blocks, JWTs, bearer tokens, "password=…"
-// style assignments and passwords embedded in URLs. It deliberately leaves UUIDs,
-// hashes, URLs and base64 payloads alone (unlike the 240-rune moderation excerpt
-// rules) because those carry the identifiers the analysis needs.
+// style assignments and passwords embedded in URLs. UUIDs, hashes, URLs and
+// base64 payloads are left alone because they carry identifiers the analysis needs.
 //
-// JSON bodies are rewritten string literal by string literal: only literals that
-// contain a marker are decoded, redacted and re-encoded, everything else stays
-// byte-identical and the document stays valid JSON.
+// It is a single scanner over the raw bytes (no regular expressions, no JSON
+// decoding): marker search with bytes.Index, then a short hand-written check per
+// hit. Replacements never contain quotes or backslashes and values stop at a
+// backslash, so a JSON document stays valid JSON.
 
 const requestArchiveRedacted = "[REDACTED]"
 
-type requestArchiveSecretRule struct {
-	// markers are lower-case substrings; the pattern only runs on text containing one.
-	markers []string
-	re      *regexp.Regexp
-	// repl is used with ReplaceAllString; replace, when set, wins.
-	repl    string
-	replace func(match []string) (string, bool)
+type requestArchiveSpan struct {
+	start, end int
+	repl       string
 }
 
-var requestArchiveSecretRules = []requestArchiveSecretRule{
-	{
-		markers: []string{"private key-----"},
-		re:      regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
-		repl:    "[REDACTED:private_key]",
-	},
-	{
-		markers: []string{"eyj"},
-		re:      regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`),
-		repl:    "[REDACTED:jwt]",
-	},
-	{
-		markers: []string{"bearer"},
-		re:      regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}`),
-		repl:    "${1}" + requestArchiveRedacted,
-	},
-	{
-		markers: []string{"sk-"},
-		re:      regexp.MustCompile(`\bsk-(?:proj-|ant-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}`),
-		repl:    "[REDACTED:api_key]",
-	},
-	{
-		markers: []string{"_live_", "_test_"},
-		re:      regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}`),
-		repl:    "[REDACTED:api_key]",
-	},
-	{
-		markers: []string{"akia", "asia"},
-		re:      regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
-		repl:    "[REDACTED:aws_access_key]",
-	},
-	{
-		markers: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"},
-		re:      regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})`),
-		repl:    "[REDACTED:github_token]",
-	},
-	{
-		markers: []string{"glpat-"},
-		re:      regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}`),
-		repl:    "[REDACTED:gitlab_token]",
-	},
-	{
-		markers: []string{"xox"},
-		re:      regexp.MustCompile(`\bxox[abposr]-[A-Za-z0-9-]{10,}`),
-		repl:    "[REDACTED:slack_token]",
-	},
-	{
-		markers: []string{"aiza"},
-		re:      regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}`),
-		repl:    "[REDACTED:google_api_key]",
-	},
-	{
-		markers: []string{
-			"password", "passwd", "pwd", "secret", "api_key", "api-key", "apikey",
-			"access_token", "access-token", "auth_token", "auth-token",
-			"refresh_token", "refresh-token", "private_key", "private-key",
-		},
-		re: regexp.MustCompile(`(?i)\b(password|passwd|pwd|client[_-]?secret|secret[_-]?key|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)(["']?\s*[:=]\s*)(["']?)([^"'\s,;{}()\[\]<>]{6,})`),
-		replace: func(m []string) (string, bool) {
-			if requestArchiveLooksLikePlaceholder(m[4]) {
-				return m[0], false
-			}
-			return m[1] + m[2] + m[3] + requestArchiveRedacted, true
-		},
-	},
-	{
-		markers: []string{"://"},
-		re:      regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@"']+:)([^/\s@"']+)(@)`),
-		replace: func(m []string) (string, bool) {
-			if requestArchiveLooksLikePlaceholder(m[2]) {
-				return m[0], false
-			}
-			return m[1] + requestArchiveRedacted + m[3], true
-		},
-	},
+type requestArchivePrefixRule struct {
+	prefix           string
+	minTail, maxTail int // maxTail 0 = unbounded
+	tail             func(byte) bool
+	repl             string
 }
 
-// requestArchiveSecretMarkers is the de-duplicated set of all rule markers.
-var requestArchiveSecretMarkers = func() [][]byte {
-	seen := map[string]bool{}
-	var out [][]byte
-	for _, rule := range requestArchiveSecretRules {
-		for _, marker := range rule.markers {
-			if !seen[marker] {
-				seen[marker] = true
-				out = append(out, []byte(marker))
-			}
-		}
-	}
-	return out
-}()
+func archiveAlnum(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+func archiveWordByte(c byte) bool   { return c == '_' || archiveAlnum(c) }
+func archiveKeyChar(c byte) bool    { return archiveWordByte(c) || c == '-' }
+func archiveUpperAlnum(c byte) bool { return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' }
+func archiveTokenChar(c byte) bool {
+	return archiveKeyChar(c) || c == '.' || c == '~' || c == '+' || c == '/' || c == '='
+}
+
+var requestArchivePrefixRules = []requestArchivePrefixRule{
+	{prefix: "sk-", minTail: 20, tail: archiveKeyChar, repl: "[REDACTED:api_key]"},
+	{prefix: "sk_live_", minTail: 16, tail: archiveAlnum, repl: "[REDACTED:api_key]"},
+	{prefix: "sk_test_", minTail: 16, tail: archiveAlnum, repl: "[REDACTED:api_key]"},
+	{prefix: "rk_live_", minTail: 16, tail: archiveAlnum, repl: "[REDACTED:api_key]"},
+	{prefix: "rk_test_", minTail: 16, tail: archiveAlnum, repl: "[REDACTED:api_key]"},
+	{prefix: "AKIA", minTail: 16, maxTail: 16, tail: archiveUpperAlnum, repl: "[REDACTED:aws_access_key]"},
+	{prefix: "ASIA", minTail: 16, maxTail: 16, tail: archiveUpperAlnum, repl: "[REDACTED:aws_access_key]"},
+	{prefix: "ghp_", minTail: 36, tail: archiveAlnum, repl: "[REDACTED:github_token]"},
+	{prefix: "gho_", minTail: 36, tail: archiveAlnum, repl: "[REDACTED:github_token]"},
+	{prefix: "ghu_", minTail: 36, tail: archiveAlnum, repl: "[REDACTED:github_token]"},
+	{prefix: "ghs_", minTail: 36, tail: archiveAlnum, repl: "[REDACTED:github_token]"},
+	{prefix: "ghr_", minTail: 36, tail: archiveAlnum, repl: "[REDACTED:github_token]"},
+	{prefix: "github_pat_", minTail: 22, tail: archiveWordByte, repl: "[REDACTED:github_token]"},
+	{prefix: "glpat-", minTail: 20, tail: archiveKeyChar, repl: "[REDACTED:gitlab_token]"},
+	{prefix: "xoxa-", minTail: 10, tail: archiveKeyChar, repl: "[REDACTED:slack_token]"},
+	{prefix: "xoxb-", minTail: 10, tail: archiveKeyChar, repl: "[REDACTED:slack_token]"},
+	{prefix: "xoxp-", minTail: 10, tail: archiveKeyChar, repl: "[REDACTED:slack_token]"},
+	{prefix: "xoxo-", minTail: 10, tail: archiveKeyChar, repl: "[REDACTED:slack_token]"},
+	{prefix: "xoxs-", minTail: 10, tail: archiveKeyChar, repl: "[REDACTED:slack_token]"},
+	{prefix: "xoxr-", minTail: 10, tail: archiveKeyChar, repl: "[REDACTED:slack_token]"},
+	{prefix: "AIza", minTail: 35, maxTail: 35, tail: archiveKeyChar, repl: "[REDACTED:google_api_key]"},
+}
+
+// Lower-case keywords whose assigned value is redacted: password=…, "api_key": "…".
+var requestArchiveAssignKeywords = []string{
+	"password", "passwd", "pwd", "client_secret", "client-secret", "secret_key", "secret-key", "secret",
+	"api_key", "api-key", "apikey", "access_token", "access-token", "auth_token", "auth-token",
+	"refresh_token", "refresh-token", "private_key", "private-key",
+}
 
 var requestArchivePlaceholderWords = map[string]bool{
 	"string": true, "str": true, "number": true, "int": true, "integer": true,
@@ -155,158 +104,325 @@ func requestArchiveLooksLikePlaceholder(value string) bool {
 	return strings.Trim(lower, "*x.•-_") == ""
 }
 
-// redactRequestArchiveText applies every rule whose marker appears in text.
-func redactRequestArchiveText(text string) (string, int) {
-	if text == "" {
-		return text, 0
+// archiveBoundaryBefore reports whether a token may start at i: start of input,
+// a non-word byte, or a JSON escape such as \n right before it.
+func archiveBoundaryBefore(b []byte, i int) bool {
+	if i <= 0 || !archiveWordByte(b[i-1]) {
+		return true
 	}
-	lower := strings.ToLower(text)
-	total := 0
-	for _, rule := range requestArchiveSecretRules {
-		if !requestArchiveContainsAny(lower, rule.markers) {
-			continue
-		}
-		if rule.markers[0] == "://" && !strings.Contains(text, "@") {
-			continue
-		}
-		count := 0
-		if rule.replace != nil {
-			text = rule.re.ReplaceAllStringFunc(text, func(match string) string {
-				sub := rule.re.FindStringSubmatch(match)
-				if sub == nil {
-					return match
-				}
-				out, changed := rule.replace(sub)
-				if changed {
-					count++
-				}
-				return out
-			})
-		} else {
-			count = len(rule.re.FindAllStringIndex(text, -1))
-			if count > 0 {
-				text = rule.re.ReplaceAllString(text, rule.repl)
-			}
-		}
-		if count > 0 {
-			total += count
-			lower = strings.ToLower(text)
-		}
-	}
-	return text, total
+	c := b[i-1]
+	return i >= 2 && b[i-2] == '\\' && (c == 'n' || c == 't' || c == 'r' || c == 'b' || c == 'f')
 }
 
-func requestArchiveContainsAny(lower string, markers []string) bool {
-	for _, marker := range markers {
-		if strings.Contains(lower, marker) {
+func archiveHasPrefix(b []byte, prefix string) bool {
+	if len(b) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if b[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func archiveEqualFoldASCII(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// redactRequestArchiveBytes returns b with credentials replaced (b itself when
+// nothing matched) and the number of replacements. One left-to-right pass.
+func redactRequestArchiveBytes(b []byte) ([]byte, int) {
+	var spans []requestArchiveSpan
+	for i := 0; i < len(b); i++ {
+		var sp requestArchiveSpan
+		ok := false
+		switch b[i] {
+		case 's', 'r', 'A', 'g', 'x':
+			sp, ok = archiveMatchPrefixToken(b, i)
+		case 'e':
+			sp, ok = archiveMatchJWT(b, i)
+		case 'B', 'b':
+			sp, ok = archiveMatchBearer(b, i)
+		case '-':
+			sp, ok = archiveMatchPrivateKey(b, i)
+		case ':':
+			if i+2 < len(b) && b[i+1] == '/' && b[i+2] == '/' {
+				sp, ok = archiveMatchURLPassword(b, i)
+			} else {
+				sp, ok = archiveMatchAssignment(b, i)
+			}
+		case '=':
+			sp, ok = archiveMatchAssignment(b, i)
+		}
+		if ok {
+			spans = append(spans, sp)
+			i = sp.end - 1
+		}
+	}
+	if len(spans) == 0 {
+		return b, 0
+	}
+	out := make([]byte, 0, len(b))
+	last := 0
+	for _, sp := range spans {
+		out = append(out, b[last:sp.start]...)
+		out = append(out, sp.repl...)
+		last = sp.end
+	}
+	return append(out, b[last:]...), len(spans)
+}
+
+func archiveMatchPrefixToken(b []byte, i int) (requestArchiveSpan, bool) {
+	if !archiveBoundaryBefore(b, i) {
+		return requestArchiveSpan{}, false
+	}
+	for _, rule := range requestArchivePrefixRules {
+		if rule.prefix[0] != b[i] || !archiveHasPrefix(b[i:], rule.prefix) {
+			continue
+		}
+		j := i + len(rule.prefix)
+		k := j
+		for k < len(b) && rule.tail(b[k]) {
+			k++
+		}
+		n := k - j
+		if n < rule.minTail || (rule.maxTail > 0 && n != rule.maxTail) {
+			continue
+		}
+		return requestArchiveSpan{start: i, end: k, repl: rule.repl}, true
+	}
+	return requestArchiveSpan{}, false
+}
+
+// archiveMatchJWT matches header.payload.signature starting with "eyJ".
+func archiveMatchJWT(b []byte, i int) (requestArchiveSpan, bool) {
+	if !archiveHasPrefix(b[i:], "eyJ") || !archiveBoundaryBefore(b, i) {
+		return requestArchiveSpan{}, false
+	}
+	k := i
+	for part := 0; part < 3; part++ {
+		start := k
+		for k < len(b) && archiveKeyChar(b[k]) {
+			k++
+		}
+		if k-start < 8 {
+			return requestArchiveSpan{}, false
+		}
+		if part < 2 {
+			if k >= len(b) || b[k] != '.' {
+				return requestArchiveSpan{}, false
+			}
+			k++
+		}
+	}
+	return requestArchiveSpan{start: i, end: k, repl: "[REDACTED:jwt]"}, true
+}
+
+// archiveMatchBearer keeps "Bearer " and replaces the token after it.
+func archiveMatchBearer(b []byte, i int) (requestArchiveSpan, bool) {
+	if len(b)-i < 8 || !archiveEqualFoldASCII(b[i:i+6], "bearer") || !archiveBoundaryBefore(b, i) {
+		return requestArchiveSpan{}, false
+	}
+	j := i + 6
+	if b[j] != ' ' && b[j] != '\t' {
+		return requestArchiveSpan{}, false
+	}
+	for j < len(b) && (b[j] == ' ' || b[j] == '\t') {
+		j++
+	}
+	k := j
+	for k < len(b) && archiveTokenChar(b[k]) {
+		k++
+	}
+	if k-j < 16 {
+		return requestArchiveSpan{}, false
+	}
+	return requestArchiveSpan{start: j, end: k, repl: requestArchiveRedacted}, true
+}
+
+// archiveMatchPrivateKey replaces a whole PEM private key block that lies inside
+// one string (no unescaped quote in between, so JSON structure is untouched).
+func archiveMatchPrivateKey(b []byte, i int) (requestArchiveSpan, bool) {
+	if !archiveHasPrefix(b[i:], "-----BEGIN ") {
+		return requestArchiveSpan{}, false
+	}
+	headEnd := min(len(b), i+96)
+	if bytes.Index(b[i:headEnd], []byte("PRIVATE KEY-----")) < 0 {
+		return requestArchiveSpan{}, false
+	}
+	limit := min(len(b), i+64<<10)
+	e := bytes.Index(b[i+11:limit], []byte("-----END "))
+	if e < 0 {
+		return requestArchiveSpan{}, false
+	}
+	e += i + 11
+	f := bytes.Index(b[e:min(limit, e+96)], []byte("KEY-----"))
+	if f < 0 {
+		return requestArchiveSpan{}, false
+	}
+	end := e + f + len("KEY-----")
+	for k := i; k < end; k++ {
+		if b[k] == '"' && (k == 0 || b[k-1] != '\\') {
+			return requestArchiveSpan{}, false
+		}
+	}
+	return requestArchiveSpan{start: i, end: end, repl: "[REDACTED:private_key]"}, true
+}
+
+// archiveMatchURLPassword replaces the password in scheme://user:password@host.
+func archiveMatchURLPassword(b []byte, i int) (requestArchiveSpan, bool) {
+	if i == 0 || !archiveAlnum(b[i-1]) {
+		return requestArchiveSpan{}, false
+	}
+	stop := func(c byte) bool {
+		return c == '/' || c == '@' || c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+			c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>'
+	}
+	j := i + 3
+	u := j
+	for u < len(b) && u-j < 128 && !stop(b[u]) && b[u] != ':' {
+		u++
+	}
+	if u == j || u >= len(b) || b[u] != ':' {
+		return requestArchiveSpan{}, false
+	}
+	p := u + 1
+	q := p
+	for q < len(b) && q-p < 256 && !stop(b[q]) {
+		q++
+	}
+	if q == p || q >= len(b) || b[q] != '@' || requestArchiveLooksLikePlaceholder(string(b[p:q])) {
+		return requestArchiveSpan{}, false
+	}
+	return requestArchiveSpan{start: p, end: q, repl: requestArchiveRedacted}, true
+}
+
+func archiveValueChar(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '"', '\'', '\\', ',', ';', '{', '}', '(', ')', '[', ']', '<', '>', '`':
+		return false
+	}
+	return true
+}
+
+// archiveMatchAssignment handles `password=…`, `secret: …`, `"api_key": "…"` and
+// `API_KEY := "…"`; b[i] is ':' or '='. The span covers only the value.
+func archiveMatchAssignment(b []byte, i int) (requestArchiveSpan, bool) {
+	none := requestArchiveSpan{}
+	opEnd := i + 1
+	if b[i] == '=' {
+		if opEnd < len(b) && (b[opEnd] == '=' || b[opEnd] == '>') {
+			return none, false
+		}
+		if i > 0 && (b[i-1] == '=' || b[i-1] == '!' || b[i-1] == '<' || b[i-1] == '>' || b[i-1] == ':') {
+			return none, false
+		}
+	} else if opEnd < len(b) && b[opEnd] == '=' {
+		opEnd++
+	}
+
+	// Key: optional closing quote (" ' or \"), then up to 40 word bytes.
+	k := i - 1
+	for k >= 0 && (b[k] == ' ' || b[k] == '\t') {
+		k--
+	}
+	if k >= 0 && (b[k] == '"' || b[k] == '\'') {
+		k--
+		if k >= 0 && b[k] == '\\' {
+			k--
+		}
+	}
+	keyEnd := k + 1
+	for k >= 0 && keyEnd-k <= 40 && archiveKeyChar(b[k]) {
+		k--
+	}
+	keyStart := k + 1
+	if keyEnd-keyStart < 3 || keyEnd-keyStart > 40 {
+		return none, false
+	}
+	switch b[keyEnd-1] | 0x20 { // cheap reject: every keyword ends in d, t, y or n
+	case 'd', 't', 'y', 'n':
+	default:
+		return none, false
+	}
+	var buf [40]byte
+	key := buf[:keyEnd-keyStart]
+	for x := range key {
+		c := b[keyStart+x]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		key[x] = c
+	}
+	if !archiveIsSecretKey(key) {
+		return none, false
+	}
+
+	// Value: optional opening quote (" ' \" or \'), then value bytes.
+	j := opEnd
+	for j < len(b) && (b[j] == ' ' || b[j] == '\t') {
+		j++
+	}
+	if j+1 < len(b) && b[j] == '\\' && (b[j+1] == '"' || b[j+1] == '\'') {
+		j += 2
+	} else if j < len(b) && (b[j] == '"' || b[j] == '\'') {
+		j++
+	}
+	end := j
+	for end < len(b) && end-j < 512 && archiveValueChar(b[end]) {
+		end++
+	}
+	if end-j < 6 || requestArchiveLooksLikePlaceholder(string(b[j:end])) {
+		return none, false
+	}
+	return requestArchiveSpan{start: j, end: end, repl: requestArchiveRedacted}, true
+}
+
+func archiveIsSecretKey(key []byte) bool {
+	for _, kw := range requestArchiveAssignKeywords {
+		if len(key) < len(kw) || string(key[len(key)-len(kw):]) != kw {
+			continue
+		}
+		if len(key) == len(kw) {
+			return true
+		}
+		if sep := key[len(key)-len(kw)-1]; sep == '_' || sep == '-' {
 			return true
 		}
 	}
 	return false
 }
 
-// redactRequestArchiveJSON redacts secrets inside the string literals of a valid
-// JSON document. Literals without a marker are copied verbatim.
-func redactRequestArchiveJSON(body []byte) ([]byte, int) {
-	if len(body) == 0 {
-		return body, 0
+// redactRequestArchiveText redacts credentials in free text.
+func redactRequestArchiveText(text string) (string, int) {
+	if text == "" {
+		return text, 0
 	}
-	// ASCII-only lowering keeps byte offsets aligned with body (markers are ASCII;
-	// bytes.ToLower may change the length of some multi-byte characters).
-	lower := requestArchiveASCIILower(body)
-	var hits []int
-	for _, marker := range requestArchiveSecretMarkers {
-		for offset := 0; ; {
-			idx := bytes.Index(lower[offset:], marker)
-			if idx < 0 {
-				break
-			}
-			hits = append(hits, offset+idx)
-			offset += idx + len(marker)
-		}
-	}
-	if len(hits) == 0 {
-		return body, 0
-	}
-	sort.Ints(hits)
-
-	var out *bytes.Buffer
-	copied := 0
-	total := 0
-	next := 0
-	for i := 0; i < len(body) && next < len(hits); {
-		if body[i] != '"' {
-			i++
-			continue
-		}
-		end := requestArchiveStringEnd(body, i)
-		if end < 0 {
-			break
-		}
-		for next < len(hits) && hits[next] < i {
-			next++
-		}
-		if next < len(hits) && hits[next] <= end {
-			if replaced, n := redactRequestArchiveJSONLiteral(body[i : end+1]); n > 0 {
-				if out == nil {
-					out = bytes.NewBuffer(make([]byte, 0, len(body)))
-				}
-				out.Write(body[copied:i])
-				out.Write(replaced)
-				copied = end + 1
-				total += n
-			}
-		}
-		i = end + 1
-	}
-	if out == nil {
-		return body, 0
-	}
-	out.Write(body[copied:])
-	return out.Bytes(), total
-}
-
-func requestArchiveASCIILower(b []byte) []byte {
-	out := make([]byte, len(b))
-	for i, ch := range b {
-		if ch >= 'A' && ch <= 'Z' {
-			ch += 'a' - 'A'
-		}
-		out[i] = ch
-	}
-	return out
-}
-
-// requestArchiveStringEnd returns the index of the closing quote of the JSON
-// string literal starting at start, or -1.
-func requestArchiveStringEnd(body []byte, start int) int {
-	for j := start + 1; j < len(body); j++ {
-		switch body[j] {
-		case '\\':
-			j++
-		case '"':
-			return j
-		}
-	}
-	return -1
-}
-
-func redactRequestArchiveJSONLiteral(literal []byte) ([]byte, int) {
-	var value string
-	if err := json.Unmarshal(literal, &value); err != nil {
-		return nil, 0
-	}
-	redacted, n := redactRequestArchiveText(value)
+	out, n := redactRequestArchiveBytes([]byte(text))
 	if n == 0 {
-		return nil, 0
+		return text, 0
 	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(redacted); err != nil {
-		return nil, 0
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), n
+	return string(out), n
+}
+
+// redactRequestArchiveJSON redacts credentials inside a JSON document. The scanner
+// never touches quotes or escapes, so the result is still valid JSON; a body with
+// nothing to redact is returned as-is (same slice).
+func redactRequestArchiveJSON(body []byte) ([]byte, int) {
+	return redactRequestArchiveBytes(body)
 }
 
 var requestArchiveSensitiveHeaders = map[string]bool{

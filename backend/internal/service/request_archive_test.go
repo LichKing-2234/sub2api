@@ -225,6 +225,34 @@ func TestRedactRequestArchiveHeadersAndQuery(t *testing.T) {
 	require.Contains(t, text, "https://bob:[REDACTED]@github.com/x/y.git")
 }
 
+func TestRedactRequestArchiveTextCases(t *testing.T) {
+	jwt := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+	cases := []struct{ in, want string }{
+		{`token ` + jwt + ` end`, `token [REDACTED:jwt] end`},
+		{`Authorization: Bearer abcdefghijklmnop1234`, `Authorization: Bearer [REDACTED]`},
+		{`{"api_key": "abc123def456"}`, `{"api_key": "[REDACTED]"}`},
+		{`apiKey := "abcdef123456"`, `apiKey := "[REDACTED]"`},
+		{`DB_PASSWORD=Sup3rSecret!`, `DB_PASSWORD=[REDACTED]`},
+		{`if password == "hunter2xyz" {`, `if password == "hunter2xyz" {`},
+		{`password: string`, `password: string`},
+		{`secret = os.getenv("X")`, `secret = os.getenv("X")`},
+		{`desk-1234567890abcdefghijklmn`, `desk-1234567890abcdefghijklmn`},
+		{`aws AKIAABCDEFGHIJKLMNOP ok`, `aws [REDACTED:aws_access_key] ok`},
+		{`line\nsk-abcdefghijklmnopqrstuvwx`, `line\n[REDACTED:api_key]`},
+		{`"-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"`, `"[REDACTED:private_key]"`},
+	}
+	for _, tc := range cases {
+		got, _ := redactRequestArchiveText(tc.in)
+		require.Equal(t, tc.want, got, tc.in)
+	}
+	// Escaped JSON inside JSON (tool arguments) stays valid after redaction.
+	doc := []byte(`{"arguments":"{\"password\":\"Sup3rSecretValue\",\"user\":\"bob\"}"}`)
+	out, n := redactRequestArchiveJSON(doc)
+	require.Equal(t, 1, n)
+	require.True(t, json.Valid(out))
+	require.NotContains(t, string(out), "Sup3rSecretValue")
+}
+
 func TestEncodeRequestArchiveLineEmbedsJSONBodyAndTurnMeta(t *testing.T) {
 	turnMeta := `{\"turn_id\":\"turn-1\",\"session_id\":\"sess-1\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\",\"request_kind\":\"turn\"}`
 	body := []byte("{\n  \"model\": \"gpt-5\",\n  \"client_metadata\": {\"x-codex-turn-metadata\": \"" + turnMeta + "\"}\n}")
