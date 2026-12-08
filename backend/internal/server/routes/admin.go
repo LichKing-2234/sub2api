@@ -659,6 +659,12 @@ func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 		backup.PUT("/image-storage", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.UpdateImageStorageConfig)
 		backup.POST("/image-storage/test", h.Admin.Backup.TestImageStorageConnection)
 
+		// Fork-only: request archive object storage (shares the backup S3 client).
+		// Changing the target can send archived requests to another account: step-up 2FA.
+		backup.GET("/request-archive", h.RequestArchive.GetConfig)
+		backup.PUT("/request-archive", gin.HandlerFunc(stepUpAuth), h.RequestArchive.UpdateConfig)
+		backup.POST("/request-archive/test", h.RequestArchive.TestConnection)
+
 		// 定时备份配置
 		backup.GET("/schedule", h.Admin.Backup.GetSchedule)
 		backup.PUT("/schedule", h.Admin.Backup.UpdateSchedule)
