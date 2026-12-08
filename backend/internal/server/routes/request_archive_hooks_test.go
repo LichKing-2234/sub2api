@@ -19,7 +19,7 @@ func TestForkRequestArchiveHooksArePresent(t *testing.T) {
 		lines []string
 	}{
 		{"../router.go", []string{
-			"routes.RegisterRequestArchive(r, v1, h, adminAuth, auditLog, stepUpAuth, settingService, panelRateLimiter)",
+			"routes.RegisterRequestArchive(r, handlers, adminAuth, auditLog, stepUpAuth, settingService)",
 		}},
 		{"../../handler/openai_gateway_handler.go", []string{
 			"requestArchiveWSTurn(c, 1, firstMessage)",
@@ -40,11 +40,10 @@ func TestForkRequestArchiveHooksArePresent(t *testing.T) {
 			require.Contains(t, string(data), line, "fork-only request archive hook missing in %s", hook.file)
 		}
 	}
-	// The registration must precede the gateway routes: r.Use only applies to
-	// routes registered after it.
+	// The registration must precede every route registration: r.Use only applies
+	// to routes registered after it.
 	router, err := os.ReadFile("../router.go")
 	require.NoError(t, err)
 	src := string(router)
-	require.Less(t, strings.Index(src, "routes.RegisterRequestArchive("), strings.Index(src, "routes.RegisterGatewayRoutes("))
-	require.Less(t, strings.Index(src, "routes.RegisterRequestArchive("), strings.Index(src, "routes.RegisterKiroNativeRoutes("))
+	require.Less(t, strings.Index(src, "routes.RegisterRequestArchive("), strings.Index(src, "registerRoutes(r, handlers,"))
 }

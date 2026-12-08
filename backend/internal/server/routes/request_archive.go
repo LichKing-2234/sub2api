@@ -11,19 +11,17 @@ import (
 // archive with one call from router.go, so upstream route files stay untouched.
 //
 // It installs the engine-level capture middleware, which applies to every route
-// registered after this call (gateway, Kiro, payment, pages); the middleware
-// itself skips the panel APIs under /api/v1/ and keeps only requests that an
-// API key authenticated. It also registers the three admin settings endpoints
-// with the same middleware chain as the admin route group.
+// registered after this call (router.go calls it right before registerRoutes);
+// the middleware itself skips the panel APIs under /api/v1/ and keeps only
+// requests that an API key authenticated. It also registers the three admin
+// settings endpoints.
 func RegisterRequestArchive(
 	r *gin.Engine,
-	v1 *gin.RouterGroup,
 	h *handler.Handlers,
 	adminAuth middleware.AdminAuthMiddleware,
 	auditLog middleware.AuditLogMiddleware,
 	stepUpAuth middleware.StepUpAuthMiddleware,
 	settingService *service.SettingService,
-	panelRateLimiter *middleware.PanelRateLimiter,
 ) {
 	var svc *service.RequestArchiveService
 	if h != nil && h.Admin != nil && h.Admin.Backup != nil {
@@ -32,11 +30,10 @@ func RegisterRequestArchive(
 	archive := handler.NewRequestArchiveHandler(svc)
 	r.Use(archive.Middleware())
 
-	settings := v1.Group("/admin/backups/request-archive")
+	// Same chain as the admin route group, minus the panel rate limiter (admins
+	// are exempt from it by default and these endpoints are admin-only).
+	settings := r.Group("/api/v1/admin/backups/request-archive")
 	settings.Use(gin.HandlerFunc(adminAuth))
-	if panelRateLimiter != nil {
-		settings.Use(panelRateLimiter.Global())
-	}
 	settings.Use(gin.HandlerFunc(auditLog))
 	settings.Use(middleware.AdminComplianceGuard(settingService))
 	if h != nil && h.Admin != nil && h.Admin.Account != nil {
