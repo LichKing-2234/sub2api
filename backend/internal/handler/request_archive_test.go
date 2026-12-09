@@ -4,8 +4,6 @@ package handler
 
 import (
 	"bytes"
-	"compress/gzip"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,103 +11,66 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/requestarchive"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
-type archiveTestSettings struct {
-	mu   sync.Mutex
-	data map[string]string
+type archiveSink struct {
+	mu     sync.Mutex
+	metas  []requestarchive.Meta
+	bodies []string
 }
 
-func (r *archiveTestSettings) Get(_ context.Context, key string) (*service.Setting, error) {
-	v, _ := r.GetValue(context.Background(), key)
-	return &service.Setting{Key: key, Value: v}, nil
-}
-func (r *archiveTestSettings) GetValue(_ context.Context, key string) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.data[key], nil
-}
-func (r *archiveTestSettings) Set(_ context.Context, key, value string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[key] = value
-	return nil
-}
-func (r *archiveTestSettings) GetMultiple(context.Context, []string) (map[string]string, error) {
-	return map[string]string{}, nil
-}
-func (r *archiveTestSettings) SetMultiple(context.Context, map[string]string) error { return nil }
-func (r *archiveTestSettings) GetAll(context.Context) (map[string]string, error) {
-	return map[string]string{}, nil
-}
-func (r *archiveTestSettings) Delete(context.Context, string) error { return nil }
-
-type archiveTestStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
+func newArchiveSink(t *testing.T) (*archiveSink, *requestarchive.Tap) {
+	sink := &archiveSink{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		nl := bytes.IndexByte(raw, '\n')
+		var meta requestarchive.Meta
+		require.NoError(t, json.Unmarshal(raw[:nl], &meta))
+		sink.mu.Lock()
+		sink.metas = append(sink.metas, meta)
+		sink.bodies = append(sink.bodies, string(raw[nl+1:]))
+		sink.mu.Unlock()
+		w.Header().Set("X-Archive-Enabled", "true")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+	tap := requestarchive.NewFromEnv(func(k string) string {
+		return map[string]string{"GATEWAY_REQUEST_ARCHIVE_URL": srv.URL, "GATEWAY_REQUEST_ARCHIVE_SENDERS": "1"}[k]
+	}, nil)
+	require.NotNil(t, tap)
+	return sink, tap
 }
 
-func (s *archiveTestStore) PutObject(_ context.Context, key string, body []byte, _ string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.objects[key] = append([]byte(nil), body...)
-	return nil
-}
-func (s *archiveTestStore) ListPrefixes(context.Context, string) ([]string, error) { return nil, nil }
-func (s *archiveTestStore) ListKeys(context.Context, string) ([]string, error)     { return nil, nil }
-func (s *archiveTestStore) DeleteKey(context.Context, string) error                { return nil }
-func (s *archiveTestStore) HeadBucket(context.Context) error                       { return nil }
-
-func (s *archiveTestStore) records(t *testing.T) []map[string]any {
+func (s *archiveSink) wait(t *testing.T, n int) {
 	t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []map[string]any
-	for _, data := range s.objects {
-		dec, err := zstd.NewReader(bytes.NewReader(data))
-		require.NoError(t, err)
-		raw, err := io.ReadAll(dec)
-		dec.Close()
-		require.NoError(t, err)
-		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			var rec map[string]any
-			require.NoError(t, json.Unmarshal([]byte(line), &rec))
-			out = append(out, rec)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.mu.Lock()
+		got := len(s.metas)
+		s.mu.Unlock()
+		if got >= n {
+			return
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("archived %d records, want %d", got, n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return out
 }
 
-func newTestRequestArchive(t *testing.T) (*RequestArchiveHandler, *service.RequestArchiveService, *archiveTestStore) {
-	t.Helper()
-	settings := service.DefaultRequestArchiveSettings()
-	settings.ReuseBackupS3 = false
-	settings.Bucket, settings.AccessKeyID, settings.SecretAccessKey = "bucket", "ak", "sk"
-	raw, err := json.Marshal(settings)
-	require.NoError(t, err)
-	repo := &archiveTestSettings{data: map[string]string{"request_archive_config": string(raw)}}
-	store := &archiveTestStore{objects: map[string][]byte{}}
-	svc := service.NewRequestArchiveService(repo, nil, nil, func(context.Context, *service.BackupS3Config) (service.RequestArchiveObjectStore, error) {
-		return store, nil
-	})
-	svc.Start()
-	t.Cleanup(svc.Stop)
-	require.True(t, svc.Active())
-	return NewRequestArchiveHandler(svc), svc, store
-}
-
-// newArchiveRouter mirrors production order: archive (engine level) first, then
+// newArchiveRouter mirrors production order: the tap (engine level) first, then
 // the route chain's API key auth, then the handler reading the body.
-func newArchiveRouter(h *RequestArchiveHandler) *gin.Engine {
+func newArchiveRouter(tap *requestarchive.Tap) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.Use(h.Middleware())
+	router.Use(RequestArchiveMiddleware(tap))
 	groupID := int64(3)
 	authed := router.Group("", func(c *gin.Context) {
 		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 11, UserID: 22, GroupID: &groupID,
@@ -132,11 +93,11 @@ func newArchiveRouter(h *RequestArchiveHandler) *gin.Engine {
 	return router
 }
 
-func TestRequestArchiveCapturesGatewayBodyAsSent(t *testing.T) {
-	h, svc, store := newTestRequestArchive(t)
-	router := newArchiveRouter(h)
+func TestRequestArchiveTapSendsGatewayRequests(t *testing.T) {
+	sink, tap := newArchiveSink(t)
+	router := newArchiveRouter(tap)
 
-	body := `{"model":"gpt-5","input":"hello","client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"t-1\",\"turn_trigger\":\"composer\"}"}}`
+	body := `{"model":"gpt-5","input":"hello"}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses?alt=sse", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "codex-tui/0.170.0 (Mac OS 26.1; arm64)")
@@ -144,76 +105,56 @@ func TestRequestArchiveCapturesGatewayBodyAsSent(t *testing.T) {
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusAccepted, rec.Code)
-
 	// Not archived: no API key on the request, or a panel API.
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/unauthenticated", strings.NewReader(`{"a":1}`)))
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/admin/thing", strings.NewReader(`{"a":1}`)))
 
-	svc.Stop()
-	records := store.records(t)
-	require.Len(t, records, 1)
-	got := records[0]
-	require.Equal(t, "http", got["transport"])
-	require.Equal(t, "/v1/responses", got["path"])
-	require.Equal(t, "alt=sse", got["query"])
-	require.EqualValues(t, 202, got["status"])
-	require.EqualValues(t, 22, got["user_id"])
-	require.EqualValues(t, 11, got["api_key_id"])
-	require.EqualValues(t, 3, got["group_id"])
-	require.Equal(t, "openai", got["platform"])
-	require.Equal(t, true, got["codex_client"])
-	require.Equal(t, "t-1", got["turn"].(map[string]any)["turn_id"])
-	require.Equal(t, "gpt-5", got["body"].(map[string]any)["model"])
-	require.Equal(t, "[REDACTED]", got["headers"].(map[string]any)["Authorization"].([]any)[0])
-	require.Zero(t, svc.Status().ReservedBytes, "discarded captures release their budget")
-}
-
-func TestRequestArchiveDecodesCompressedBody(t *testing.T) {
-	h, svc, store := newTestRequestArchive(t)
-	router := newArchiveRouter(h)
-
-	var gz bytes.Buffer
-	zw := gzip.NewWriter(&gz)
-	_, _ = zw.Write([]byte(`{"model":"gpt-5","input":"compressed"}`))
-	require.NoError(t, zw.Close())
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(gz.Bytes()))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Content-Encoding", "gzip")
-	router.ServeHTTP(httptest.NewRecorder(), req)
-
-	svc.Stop()
-	records := store.records(t)
-	require.Len(t, records, 1)
-	require.Equal(t, "json", records[0]["body_encoding"])
-	require.Equal(t, "compressed", records[0]["body"].(map[string]any)["input"])
-	require.EqualValues(t, gz.Len(), records[0]["body_bytes"], "body_bytes is the size on the wire")
+	sink.wait(t, 1)
+	time.Sleep(50 * time.Millisecond)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Len(t, sink.metas, 1)
+	got := sink.metas[0]
+	require.Equal(t, body, sink.bodies[0])
+	require.Equal(t, "http", got.Transport)
+	require.Equal(t, "/v1/responses", got.Path)
+	require.Equal(t, "alt=sse", got.Query)
+	require.Equal(t, 202, got.Status)
+	require.EqualValues(t, 22, got.UserID)
+	require.EqualValues(t, 11, got.APIKeyID)
+	require.EqualValues(t, 3, *got.GroupID)
+	require.Equal(t, "openai", got.Platform)
+	require.True(t, got.CodexClient)
+	require.Equal(t, []string{"[REDACTED]"}, got.Headers["Authorization"], "raw keys never leave the gateway")
 }
 
 func TestRequestArchiveWSTurnFirstCaptureWins(t *testing.T) {
-	h, svc, store := newTestRequestArchive(t)
-	router := newArchiveRouter(h)
+	sink, tap := newArchiveSink(t)
+	router := newArchiveRouter(tap)
 	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Connection", "Upgrade")
 	router.ServeHTTP(httptest.NewRecorder(), req)
 
-	svc.Stop()
-	records := store.records(t)
-	require.Len(t, records, 2)
-	turns := map[float64]string{}
-	for _, rec := range records {
-		require.Equal(t, "ws", rec["transport"])
-		require.EqualValues(t, 11, rec["api_key_id"])
-		turns[rec["ws_turn"].(float64)] = rec["body"].(map[string]any)["model"].(string)
+	sink.wait(t, 2)
+	time.Sleep(50 * time.Millisecond)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Len(t, sink.metas, 2)
+	turns := map[int]string{}
+	for i, m := range sink.metas {
+		require.Equal(t, "ws", m.Transport)
+		require.EqualValues(t, 11, m.APIKeyID)
+		turns[m.WSTurn] = sink.bodies[i]
 	}
-	require.Equal(t, map[float64]string{1: "gpt-5", 2: "gpt-5"}, turns)
+	require.Contains(t, turns[1], `"model":"gpt-5"`)
+	require.Contains(t, turns[2], `"input":[]`)
 }
 
-func TestRequestArchiveNilHandlerIsNoop(t *testing.T) {
+func TestRequestArchiveNilTapIsNoop(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	var h *RequestArchiveHandler
 	router := gin.New()
-	router.Use(h.Middleware())
+	router.Use(RequestArchiveMiddleware(nil))
 	router.POST("/x", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x", strings.NewReader("{}")))

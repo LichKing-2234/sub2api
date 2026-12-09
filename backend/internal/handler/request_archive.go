@@ -7,105 +7,98 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/requestarchive"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
-	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
-// Fork-only (LichKing-2234/sub2api): request archive capture and admin settings.
+// Fork-only (LichKing-2234/sub2api): request archive tap.
 //
-// Middleware is one engine-level middleware (see routes/request_archive.go). It
-// runs before the route chain, records the body bytes while the gateway reads
-// them, and after the chain keeps only requests that an API key authenticated,
-// i.e. gateway requests. Panel APIs under /api/v1/ are skipped up front.
-// Responses WebSocket turns are archived per frame via requestArchiveWSTurn.
+// RequestArchiveMiddleware is one engine-level middleware (registered from
+// router.go). It runs before every route chain, copies the body while the
+// gateway reads it, and after the chain keeps only requests that an API key
+// authenticated, i.e. gateway requests; panel APIs under /api/v1/ are skipped
+// up front. Responses WebSocket turns are archived per frame by
+// requestArchiveWSTurn. Everything else (redaction, S3, retention) happens in
+// the separate sub2api-request-archive service.
 
 const requestArchiveWSContextKey = "fork_request_archive_ws"
 
-// RequestArchiveHandler captures gateway requests and serves the archive settings.
-type RequestArchiveHandler struct {
-	svc *service.RequestArchiveService
-}
-
-// NewRequestArchiveHandler wraps the archive service; nil is allowed (no-op).
-func NewRequestArchiveHandler(svc *service.RequestArchiveService) *RequestArchiveHandler {
-	return &RequestArchiveHandler{svc: svc}
-}
-
-// Middleware is the engine-level capture middleware.
-func (h *RequestArchiveHandler) Middleware() gin.HandlerFunc {
-	return func(c *gin.Context) { h.around(c, c.Next) }
-}
-
-func (h *RequestArchiveHandler) around(c *gin.Context, next func()) {
-	req := c.Request
-	if h == nil || h.svc == nil || req == nil || req.URL == nil || !h.svc.Active() ||
-		strings.HasPrefix(req.URL.Path, "/api/v1/") {
-		next()
-		return
-	}
-	started := time.Now()
-	if requestArchiveIsWebSocketUpgrade(req) {
-		c.Set(requestArchiveWSContextKey, &requestArchiveWSState{svc: h.svc, header: req.Header.Clone(), seen: map[int]struct{}{}})
-		next()
-		return
-	}
-	if !requestArchiveMethodHasBody(req.Method) {
-		next()
-		return
-	}
-	capture := h.svc.CaptureBody(req.Body, req.ContentLength)
-	if capture == nil {
-		next()
-		return
-	}
-	header := req.Header.Clone()
-	path, query := req.URL.Path, req.URL.RawQuery
-	req.Body = capture
-	defer func() {
-		if _, ok := middleware2.GetAPIKeyFromContext(c); !ok {
-			capture.Discard() // not a gateway request (or rejected before auth)
+// RequestArchiveMiddleware returns the capture middleware for tap (nil tap: no-op).
+func RequestArchiveMiddleware(tap *requestarchive.Tap) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		req := c.Request
+		if tap == nil || req == nil || req.URL == nil || !tap.Active() || strings.HasPrefix(req.URL.Path, "/api/v1/") {
+			c.Next()
 			return
 		}
-		rec := capture.Record(started)
-		requestArchiveFillMeta(rec, c, "http")
-		rec.Path, rec.Query = path, query
-		rec.Status = c.Writer.Status()
-		rec.DurationMs = time.Since(started).Milliseconds()
-		rec.SetHeader(header, true)
-		h.svc.Submit(rec)
-	}()
-	next()
+		started := requestarchive.Now()
+		if requestArchiveIsWebSocketUpgrade(req) {
+			c.Set(requestArchiveWSContextKey, &requestArchiveWSState{tap: tap, header: requestarchive.SafeHeaders(req.Header), seen: map[int]struct{}{}})
+			c.Next()
+			return
+		}
+		if !requestArchiveMethodHasBody(req.Method) {
+			c.Next()
+			return
+		}
+		capture := tap.CaptureBody(req.Body, req.ContentLength)
+		if capture == nil {
+			c.Next()
+			return
+		}
+		header := requestarchive.SafeHeaders(req.Header)
+		path, query := req.URL.Path, req.URL.RawQuery
+		req.Body = capture
+		defer func() {
+			if _, ok := middleware2.GetAPIKeyFromContext(c); !ok {
+				capture.Discard() // not a gateway request, or rejected before auth
+				return
+			}
+			meta := requestArchiveMeta(c, "http", header, started)
+			meta.Path, meta.Query = path, query
+			meta.Status = c.Writer.Status()
+			meta.DurationMs = time.Since(started).Milliseconds()
+			capture.Submit(meta)
+		}()
+		c.Next()
+	}
 }
 
-func requestArchiveFillMeta(rec *service.RequestArchiveRecord, c *gin.Context, transport string) {
-	rec.Transport = transport
-	rec.Method = c.Request.Method
-	if c.Request.URL != nil {
-		rec.Path = c.Request.URL.Path
-		rec.Query = c.Request.URL.RawQuery
+func requestArchiveMeta(c *gin.Context, transport string, header map[string][]string, started time.Time) requestarchive.Meta {
+	h := http.Header(header)
+	meta := requestarchive.Meta{
+		Time:        started.UTC(),
+		Transport:   transport,
+		Method:      c.Request.Method,
+		Route:       c.FullPath(),
+		ClientIP:    c.ClientIP(),
+		Headers:     header,
+		CodexClient: openai.IsCodexOfficialClientByHeaders(h.Get("User-Agent"), h.Get("Originator")),
 	}
-	rec.Route = c.FullPath()
-	rec.ClientIP = c.ClientIP()
+	if c.Request.URL != nil {
+		meta.Path, meta.Query = c.Request.URL.Path, c.Request.URL.RawQuery
+	}
 	ctx := c.Request.Context()
 	if v, _ := ctx.Value(ctxkey.ClientRequestID).(string); v != "" {
-		rec.ClientRequestID = v
+		meta.ClientRequestID = v
 	}
 	if v, _ := ctx.Value(ctxkey.RequestID).(string); v != "" {
-		rec.RequestID = v
+		meta.RequestID = v
 	}
 	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil {
-		rec.APIKeyID = apiKey.ID
-		rec.UserID = apiKey.UserID
+		meta.APIKeyID = apiKey.ID
+		meta.UserID = apiKey.UserID
 		if apiKey.GroupID != nil {
 			groupID := *apiKey.GroupID
-			rec.GroupID = &groupID
+			meta.GroupID = &groupID
 		}
 		if apiKey.Group != nil {
-			rec.Platform = apiKey.Group.Platform
+			meta.Platform = apiKey.Group.Platform
 		}
 	}
+	return meta
 }
 
 func requestArchiveMethodHasBody(method string) bool {
@@ -117,24 +110,23 @@ func requestArchiveMethodHasBody(method string) bool {
 }
 
 func requestArchiveIsWebSocketUpgrade(r *http.Request) bool {
-	return r.Method == http.MethodGet &&
-		strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+	return r.Method == http.MethodGet && strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 }
 
 // requestArchiveWSState archives the frames of one Responses WebSocket connection.
 type requestArchiveWSState struct {
-	svc    *service.RequestArchiveService
-	header http.Header
+	tap    *requestarchive.Tap
+	header map[string][]string
 
 	metaOnce sync.Once
-	base     service.RequestArchiveRecord
+	base     requestarchive.Meta
 
 	mu   sync.Mutex
 	seen map[int]struct{}
 }
 
 // requestArchiveWSTurn archives one turn frame of a Responses WebSocket
-// connection; the first capture of a turn wins. No-op when archiving is off.
+// connection; the first capture of a turn wins. No-op when the tap is off.
 func requestArchiveWSTurn(c *gin.Context, turn int, payload []byte) {
 	if c == nil || len(payload) == 0 {
 		return
@@ -144,11 +136,11 @@ func requestArchiveWSTurn(c *gin.Context, turn int, payload []byte) {
 		return
 	}
 	st, _ := v.(*requestArchiveWSState)
-	if st == nil {
+	if st == nil || !st.tap.Active() {
 		return
 	}
 	// Auth has run by the time frames arrive, so the key is known now.
-	st.metaOnce.Do(func() { requestArchiveFillMeta(&st.base, c, "ws") })
+	st.metaOnce.Do(func() { st.base = requestArchiveMeta(c, "ws", st.header, requestarchive.Now()) })
 	if st.base.APIKeyID == 0 {
 		return
 	}
@@ -160,69 +152,8 @@ func requestArchiveWSTurn(c *gin.Context, turn int, payload []byte) {
 	st.seen[turn] = struct{}{}
 	st.mu.Unlock()
 
-	rec := st.svc.Begin(payload)
-	if rec == nil {
-		return
-	}
-	rec.CopyRequestMeta(&st.base)
-	rec.WSTurn = turn
-	// The connection header only describes the first turn's metadata.
-	rec.SetHeader(st.header, turn == 1)
-	st.svc.Submit(rec)
-}
-
-// GetConfig handles GET /api/v1/admin/backups/request-archive
-func (h *RequestArchiveHandler) GetConfig(c *gin.Context) {
-	if h == nil || h.svc == nil {
-		response.InternalError(c, "request archive is unavailable")
-		return
-	}
-	ctx := c.Request.Context()
-	cfg, err := h.svc.GetSettings(ctx)
-	if err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-	response.Success(c, gin.H{
-		"config":            cfg,
-		"secret_configured": h.svc.SecretConfigured(ctx),
-		"status":            h.svc.Status(),
-	})
-}
-
-// UpdateConfig handles PUT /api/v1/admin/backups/request-archive
-func (h *RequestArchiveHandler) UpdateConfig(c *gin.Context) {
-	if h == nil || h.svc == nil {
-		response.InternalError(c, "request archive is unavailable")
-		return
-	}
-	var req service.RequestArchiveSettings
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "Invalid request: "+err.Error())
-		return
-	}
-	cfg, err := h.svc.UpdateSettings(c.Request.Context(), req)
-	if err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-	response.Success(c, cfg)
-}
-
-// TestConnection handles POST /api/v1/admin/backups/request-archive/test
-func (h *RequestArchiveHandler) TestConnection(c *gin.Context) {
-	if h == nil || h.svc == nil {
-		response.InternalError(c, "request archive is unavailable")
-		return
-	}
-	var req service.RequestArchiveSettings
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "Invalid request: "+err.Error())
-		return
-	}
-	if err := h.svc.TestConnection(c.Request.Context(), req); err != nil {
-		response.Success(c, gin.H{"ok": false, "message": err.Error()})
-		return
-	}
-	response.Success(c, gin.H{"ok": true, "message": "connection successful"})
+	meta := st.base
+	meta.Time = requestarchive.Now().UTC()
+	meta.WSTurn = turn
+	st.tap.SubmitFrame(meta, payload)
 }

@@ -18,30 +18,21 @@ func TestForkRequestArchiveHooksArePresent(t *testing.T) {
 		file  string
 		lines []string
 	}{
-		{"../router.go", []string{
-			"routes.RegisterRequestArchive(r, handlers, adminAuth, auditLog, stepUpAuth, settingService)",
-		}},
+		{"../router.go", []string{"routes.RegisterRequestArchive(r)"}},
 		{"../../handler/openai_gateway_handler.go", []string{
 			"requestArchiveWSTurn(c, 1, firstMessage)",
 			"requestArchiveWSTurn(c, turn, payload)",
 		}},
-		{"../../../../frontend/src/views/admin/BackupView.vue", []string{
-			"<RequestArchiveSettings />",
-			"import RequestArchiveSettings from '@/components/admin/RequestArchiveSettings.vue'",
-		}},
 	}
 	for _, hook := range hooks {
 		data, err := os.ReadFile(hook.file)
-		if os.IsNotExist(err) && strings.HasSuffix(hook.file, ".vue") {
-			continue // backend-only checkout
-		}
 		require.NoError(t, err)
 		for _, line := range hook.lines {
 			require.Contains(t, string(data), line, "fork-only request archive hook missing in %s", hook.file)
 		}
 	}
-	// The registration must precede every route registration: r.Use only applies
-	// to routes registered after it.
+	// The tap must be installed before any route: r.Use only applies to routes
+	// registered after it.
 	router, err := os.ReadFile("../router.go")
 	require.NoError(t, err)
 	src := string(router)

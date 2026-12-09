@@ -129,9 +129,6 @@
         </div>
       </div>
 
-      <!-- Fork-only: request archive (shares the backup S3 client) -->
-      <RequestArchiveSettings />
-
       <!-- Schedule Config -->
       <div class="card p-6" data-testid="backup-schedule">
         <div class="mb-4">
@@ -432,7 +429,6 @@ import type {
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import BackupArchiveSettings from '@/components/admin/BackupArchiveSettings.vue'
-import RequestArchiveSettings from '@/components/admin/RequestArchiveSettings.vue'
 
 const { t } = useI18n()
 const appStore = useAppStore()
