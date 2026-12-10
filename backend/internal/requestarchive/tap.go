@@ -85,9 +85,14 @@ type Tap struct {
 	failures    atomic.Int32
 	queue       chan *record
 
-	sent, droppedBudget, droppedQueue, droppedSend, droppedRemote, disabledHits atomic.Int64
-	lastLog                                                                    atomic.Int64
-	lastWarn                                                                   atomic.Int64
+	sent          atomic.Int64
+	droppedBudget atomic.Int64
+	droppedQueue  atomic.Int64
+	droppedSend   atomic.Int64
+	droppedRemote atomic.Int64
+	disabledHits  atomic.Int64
+	lastLog       atomic.Int64
+	lastWarn      atomic.Int64
 }
 
 var (
@@ -237,9 +242,10 @@ func (t *Tap) send(rec *record, frame *bytes.Buffer) {
 		t.droppedSend.Add(1)
 		return
 	}
-	frame.Write(line)
-	frame.WriteByte('\n')
-	frame.Write(rec.body)
+	// bytes.Buffer writes only fail by panicking on out-of-memory.
+	_, _ = frame.Write(line)
+	_ = frame.WriteByte('\n')
+	_, _ = frame.Write(rec.body)
 	req, err := http.NewRequest(http.MethodPost, t.endpoint, bytes.NewReader(frame.Bytes()))
 	if err != nil {
 		t.droppedSend.Add(1)
