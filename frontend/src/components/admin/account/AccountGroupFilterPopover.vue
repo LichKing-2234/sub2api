@@ -2,15 +2,16 @@
   <div ref="containerRef" class="relative">
     <button
       type="button"
-      class="btn btn-secondary flex w-full items-center justify-center gap-1.5 sm:w-auto"
+      class="btn btn-secondary flex w-full max-w-full items-center justify-center gap-1.5 sm:w-auto"
       :class="selectedCount > 0 ? 'text-primary-600 dark:text-primary-400' : ''"
+      :title="buttonLabel"
       :aria-expanded="open"
       data-testid="account-group-filter-toggle"
       @click="toggle"
     >
-      <Icon name="users" size="sm" />
-      <span class="truncate">{{ buttonLabel }}</span>
-      <Icon name="chevronDown" size="xs" :class="['transition-transform', open && 'rotate-180']" />
+      <Icon name="users" size="sm" class="shrink-0" />
+      <span class="min-w-0 truncate">{{ buttonLabel }}</span>
+      <Icon name="chevronDown" size="xs" :class="['shrink-0 transition-transform', open && 'rotate-180']" />
     </button>
 
     <div
