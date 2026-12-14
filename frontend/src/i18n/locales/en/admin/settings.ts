@@ -1217,6 +1217,8 @@ export default {
         userDeleted: '(deleted)',
         userIdFallback: 'User #{id}',
         removeUser: 'Remove user',
+        minResetCredits: 'Minimum reset credits',
+        minResetCreditsHint: 'Leave empty or 0 for no limit. With N set, the rule only matches requests forwarded to accounts holding at least N unexpired reset credits, judged per request from the cached count shown in the account list, so changes apply automatically. Accounts whose count was never queried do not match. This condition takes precedence over user and global rules; if users are also selected, both must match.',
         errorMessage: 'Error message',
         errorMessagePlaceholder: 'Custom error message when blocked',
         errorMessageHint: 'Leave empty for the default message.',

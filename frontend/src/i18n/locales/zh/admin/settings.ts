@@ -1211,6 +1211,8 @@ export default {
         userDeleted: '（已删除）',
         userIdFallback: '用户 #{id}',
         removeUser: '移除用户',
+        minResetCredits: '重置卡数至少',
+        minResetCreditsHint: '留空或填 0 表示不限。填写 N 后，仅转发到「未过期重置卡数 ≥ N」的账号的请求命中本规则，按每次请求时账号缓存的「次数」判断，卡数变化自动生效；从未查询过次数的账号不会命中。该条件优先于指定用户和全局规则；同时指定用户时两者都要满足。',
         errorMessage: '错误消息',
         errorMessagePlaceholder: '拦截时返回的自定义错误消息',
         errorMessageHint: '留空则使用默认错误消息。',

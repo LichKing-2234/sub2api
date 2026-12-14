@@ -487,6 +487,9 @@ type BulkUpdateAccountFilters struct {
 	Group       string
 	Search      string
 	PrivacyMode string
+	// Quota narrows the targets by cached OpenAI quota state, the same way
+	// the account list does.
+	Quota AccountListQuotaFilter
 }
 
 // BulkUpdateAccountResult captures the result for a single account update.

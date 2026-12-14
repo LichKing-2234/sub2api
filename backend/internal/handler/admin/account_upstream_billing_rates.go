@@ -61,8 +61,14 @@ func (h *AccountHandler) GetUpstreamBillingRates(c *gin.Context) {
 		}
 	}
 
+	listCtx, err := withAccountListQuotaFilterQuery(c.Request.Context(), c)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
 	accounts, total, err := h.adminService.ListAccounts(
-		c.Request.Context(), page, pageSize, platform, accountType, status,
+		listCtx, page, pageSize, platform, accountType, status,
 		search, groupID, privacyMode, sortBy, sortOrder,
 	)
 	if err != nil {

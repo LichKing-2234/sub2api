@@ -1207,6 +1207,26 @@
                   />
                 </div>
 
+                <!-- Reset Credit Threshold -->
+                <div class="mt-3">
+                  <label
+                    class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                  >
+                    {{ t("admin.settings.openaiFastPolicy.minResetCredits") }}
+                  </label>
+                  <p class="mb-2 text-xs text-gray-400 dark:text-gray-500">
+                    {{ t("admin.settings.openaiFastPolicy.minResetCreditsHint") }}
+                  </p>
+                  <input
+                    v-model.number="rule.min_reset_credits"
+                    type="number"
+                    min="0"
+                    step="1"
+                    class="input w-32"
+                    :data-testid="`openai-fast-policy-min-reset-credits-${ruleIndex}`"
+                  />
+                </div>
+
                 <!-- Error Message (only when action=block) -->
                 <div v-if="rule.action === 'block'" class="mt-3">
                   <label
@@ -11787,6 +11807,11 @@ async function saveSettings() {
             user_ids:
               rule.user_ids && rule.user_ids.length > 0
                 ? [...rule.user_ids]
+                : undefined,
+            min_reset_credits:
+              Number.isInteger(rule.min_reset_credits) &&
+              (rule.min_reset_credits as number) > 0
+                ? rule.min_reset_credits
                 : undefined,
             error_message:
               rule.action === "block" ? rule.error_message : undefined,
