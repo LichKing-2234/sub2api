@@ -1057,6 +1057,9 @@ func (s *SettingService) SetOpenAIFastPolicySettings(ctx context.Context, settin
 			}
 			seenUserIDs[userID] = struct{}{}
 		}
+		if rule.MinResetCredits < 0 {
+			return fmt.Errorf("rule[%d]: min_reset_credits must be >= 0", i)
+		}
 		for j, pattern := range rule.ModelWhitelist {
 			trimmed := strings.TrimSpace(pattern)
 			if trimmed == "" {
