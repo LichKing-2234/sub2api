@@ -87,6 +87,12 @@ export default {
       allStatus: 'All Status',
       allGroups: 'All Groups',
       ungroupedGroup: 'Ungrouped',
+      groupFilter: {
+        title: 'Filter by groups (multi-select)',
+        clear: 'Clear',
+        apply: 'Apply',
+        selected: '{count} groups selected'
+      },
       oauthType: 'OAuth',
       setupToken: 'Setup Token',
       apiKey: 'API Key',

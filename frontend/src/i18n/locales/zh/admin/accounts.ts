@@ -87,6 +87,12 @@ export default {
       allStatus: '全部状态',
       allGroups: '全部分组',
       ungroupedGroup: '未分配分组',
+      groupFilter: {
+        title: '按分组筛选（可多选）',
+        clear: '清除',
+        apply: '应用',
+        selected: '已选 {count} 个分组'
+      },
       oauthType: 'OAuth',
       // Schedulable toggle
       schedulable: '参与调度',
