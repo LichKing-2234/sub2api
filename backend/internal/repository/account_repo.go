@@ -28,6 +28,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 
@@ -1029,7 +1030,7 @@ func (r *accountRepository) List(ctx context.Context, params pagination.Paginati
 	return r.ListWithFilters(ctx, params, "", "", "", "", 0, "")
 }
 
-func (r *accountRepository) accountListFilteredQuery(platform, accountType, status, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
+func (r *accountRepository) accountListFilteredQuery(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
 	q := r.client.Account.Query()
 
 	if platform != "" {
@@ -1107,6 +1108,9 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 	} else if groupID > 0 {
 		q = q.Where(dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(groupID)))
 	}
+	// A multi-group selection travels in ctx so selecting several groups does not
+	// change the repository interfaces upstream rebases touch.
+	q = applyAccountListGroupsFilter(ctx, q)
 	if privacyMode != "" {
 		q = q.Where(dbpredicate.Account(func(s *entsql.Selector) {
 			path := sqljson.Path("privacy_mode")
@@ -1126,7 +1130,7 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 }
 
 func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
-	q := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode))
+	q := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(ctx, platform, accountType, status, search, groupID, privacyMode))
 	// Clone before Count so interceptor-appended predicates (SoftDeleteMixin's
 	// deleted_at IS NULL) don't accumulate on the shared builder and pollute the
 	// subsequent list query. Same pattern used in group_repo/promo_code_repo/user_repo
@@ -1156,7 +1160,7 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 }
 
 func (r *accountRepository) ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
-	accounts, err := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode)).All(ctx)
+	accounts, err := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(ctx, platform, accountType, status, search, groupID, privacyMode)).All(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1215,6 +1219,22 @@ func accountListOrder(params pagination.PaginationParams) []func(*entsql.Selecto
 			s.OrderBy(tieOrder(s.C(dbaccount.FieldID)))
 		}}
 	}
+	// The account list's today-stats column sorts by today's upstream error
+	// count; no query argument selects a different metric for that column.
+	if sortBy == "today_stats" || sortBy == "today_upstream_errors" {
+		direction := "ASC"
+		tieOrder := entsql.Asc
+		if sortOrder == pagination.SortOrderDesc {
+			direction = "DESC"
+			tieOrder = entsql.Desc
+		}
+		return []func(*entsql.Selector){func(s *entsql.Selector) {
+			accountID := s.C(dbaccount.FieldID)
+			expression := accountTodayUpstreamErrorSortExpression(accountID)
+			s.OrderExpr(entsql.Expr(expression + " " + direction + " NULLS LAST"))
+			s.OrderBy(tieOrder(accountID))
+		}}
+	}
 
 	field := dbaccount.FieldName
 	defaultOrder := true
@@ -1254,6 +1274,25 @@ func accountListOrder(params pagination.PaginationParams) []func(*entsql.Selecto
 		return []func(*entsql.Selector){dbent.Asc(dbaccount.FieldName), dbent.Asc(dbaccount.FieldID)}
 	}
 	return []func(*entsql.Selector){dbent.Asc(field), dbent.Asc(dbaccount.FieldID)}
+}
+
+// accountTodayUpstreamErrorSortExpression counts today's provider errors for the
+// account row given by its column reference. It mirrors
+// accountUpstreamErrorPredicate and the today boundary the today-stats cell
+// uses, so the sort matches the number the UI shows.
+//
+// The boundary is inlined because ORDER BY cannot carry a query argument, so it
+// must be an unambiguous timestamptz literal: it carries the explicit UTC offset
+// and the ::timestamptz cast. A bare timestamp would be read in the session
+// TimeZone, shifting the window by the offset difference.
+//
+// shortcut: ops_error_logs has no (account_id, error_owner, created_at) index,
+// so this correlated subquery scans today's error rows per account. Add a
+// partial index before the error table grows large.
+func accountTodayUpstreamErrorSortExpression(accountIDColumn string) string {
+	today := timezone.Today().Format("2006-01-02T15:04:05Z07:00")
+	return "(SELECT COUNT(*) FROM ops_error_logs WHERE account_id = " + accountIDColumn +
+		" AND created_at >= '" + today + "'::timestamptz AND " + accountUpstreamErrorPredicate + ")"
 }
 
 func upstreamBillingRateSortExpression(extra string) string {

@@ -17,6 +17,11 @@ var (
 )
 
 const AccountListGroupUngrouped int64 = -1
+
+// AccountListGroupUngroupedValue is the account list's group filter value that
+// matches accounts belonging to no group. It is also accepted inside a
+// comma-separated multi-group filter.
+const AccountListGroupUngroupedValue = "ungrouped"
 const AccountPrivacyModeUnsetFilter = "__unset__"
 
 // OAuthRefreshPageOptions describes one bounded, cursor-stable scan of OAuth
