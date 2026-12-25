@@ -776,3 +776,36 @@ func TestAccountTestService_OpenAIChatCompletionsPathRejectsNonJSONStream(t *tes
 	require.Contains(t, recorder.Body.String(), "/v1/chat/completions")
 	require.NotContains(t, recorder.Body.String(), `"success":true`)
 }
+
+func TestAccountTestService_OpenAIOAuthCustomPromptOptions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, recorder := newTestContext()
+
+	resp := newJSONResponse(http.StatusOK, successfulResponsesProbeSSE)
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+	svc := &AccountTestService{httpUpstream: upstream}
+	account := &Account{
+		ID:          91,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "test-token"},
+	}
+
+	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-6.3-astra", "Draw a pelican riding a bicycle", "", AccountTestOptions{
+		Instructions:    "You are a strict visual probe.",
+		MaxOutputTokens: 16384,
+		ReasoningEffort: "low",
+	})
+	require.NoError(t, err)
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+	require.Len(t, upstream.requests, 1)
+
+	body, err := io.ReadAll(upstream.requests[0].Body)
+	require.NoError(t, err)
+	require.Equal(t, "Draw a pelican riding a bicycle", gjson.GetBytes(body, "input.0.content.0.text").String())
+	require.Equal(t, "You are a strict visual probe.", gjson.GetBytes(body, "instructions").String())
+	require.Equal(t, int64(16384), gjson.GetBytes(body, "max_output_tokens").Int())
+	require.Equal(t, "low", gjson.GetBytes(body, "reasoning.effort").String())
+	require.False(t, gjson.GetBytes(body, "store").Bool())
+}

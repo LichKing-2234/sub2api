@@ -68,8 +68,11 @@ type TestEvent struct {
 // AccountTestOptions carries optional media for admin connectivity tests.
 // ImageDataURL / AudioDataURL are full data URLs (data:<mime>;base64,...).
 type AccountTestOptions struct {
-	ImageDataURL string
-	AudioDataURL string
+	ImageDataURL    string
+	AudioDataURL    string
+	Instructions    string
+	MaxOutputTokens int
+	ReasoningEffort string
 }
 
 func firstAccountTestOptions(opts []AccountTestOptions) AccountTestOptions {
@@ -455,7 +458,7 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		case APIProtocolAdaptive:
 			return s.testCNProviderAdaptiveConnection(c, account, modelID, prompt)
 		case APIProtocolResponses:
-			return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode))
+			return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode), testOpts)
 		case APIProtocolChatCompletions:
 			return s.testCNProviderChatCompletionsConnection(c, account, modelID, prompt)
 		case APIProtocolAnthropic:
@@ -464,7 +467,7 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 
 	if account.IsOpenAI() {
-		return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode))
+		return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode), testOpts)
 	}
 
 	if account.IsGemini() {
@@ -889,8 +892,9 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 }
 
 // testOpenAIAccountConnection tests an OpenAI account's connection
-func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string) error {
+func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
 	ctx := c.Request.Context()
+	testOpts := firstAccountTestOptions(opts)
 	mode = normalizeAccountTestMode(mode)
 
 	// Default to openai.DefaultTestModel for OpenAI testing
@@ -962,7 +966,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
 		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
-			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
+			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken, testOpts)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
 	} else {
@@ -985,7 +989,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// A standard Platform API connectivity test must not identify as Codex:
 	// an organization can have Responses access without Codex API-key access.
 	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
-	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
+	payload := createOpenAITestPayloadWithOptions(upstreamTestModelID, isOAuth, prompt, testOpts)
 	if officialAPIKey {
 		delete(payload, "instructions")
 	}
@@ -1071,7 +1075,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 				return s.sendErrorAndEnd(c, fmt.Sprintf("Agent Identity task recovery failed: %s", err.Error()))
 			}
 			c.Request = c.Request.WithContext(markAgentIdentityTaskRecoveryTried(ctx))
-			return s.testOpenAIAccountConnection(c, account, modelID, prompt, mode)
+			return s.testOpenAIAccountConnection(c, account, modelID, prompt, mode, testOpts)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
@@ -2220,8 +2224,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	prompt string,
 	normalizedBaseURL string,
 	authToken string,
+	opts ...AccountTestOptions,
 ) error {
 	ctx := c.Request.Context()
+	testOpts := firstAccountTestOptions(opts)
 	apiURL := buildOpenAIChatCompletionsURL(normalizedBaseURL)
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
@@ -2230,7 +2236,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
+	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt, testOpts)
 	payloadBytes, _ := json.Marshal(payload)
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
@@ -2880,7 +2886,15 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 }
 
 // createOpenAITestPayload creates a test payload for OpenAI Responses API
-func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
+func createOpenAITestPayloadWithOptions(modelID string, isOAuth bool, prompt string, opts AccountTestOptions) map[string]any {
+	testPrompt := strings.TrimSpace(prompt)
+	if testPrompt == "" {
+		testPrompt = "hi"
+	}
+	// Keep the admin test endpoint bounded; the probe sends a few KB at most.
+	if len(testPrompt) > 64*1024 {
+		testPrompt = testPrompt[:64*1024]
+	}
 	payload := map[string]any{
 		"model": modelID,
 		"input": []map[string]any{
@@ -2889,7 +2903,7 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
 				"content": []map[string]any{
 					{
 						"type": "input_text",
-						"text": "hi",
+						"text": testPrompt,
 					},
 				},
 			},
@@ -2902,19 +2916,42 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
 		payload["store"] = false
 	}
 
-	// Codex and compatible upstreams use the default Codex instructions.
-	payload["instructions"] = openai.DefaultInstructions
+	instructions := strings.TrimSpace(opts.Instructions)
+	if instructions == "" {
+		instructions = openai.DefaultInstructions
+	}
+	payload["instructions"] = instructions
+
+	if opts.MaxOutputTokens > 0 {
+		maxTokens := opts.MaxOutputTokens
+		if maxTokens > 32768 {
+			maxTokens = 32768
+		}
+		payload["max_output_tokens"] = maxTokens
+	}
+
+	switch strings.ToLower(strings.TrimSpace(opts.ReasoningEffort)) {
+	case "low", "medium", "high":
+		payload["reasoning"] = map[string]any{"effort": strings.ToLower(strings.TrimSpace(opts.ReasoningEffort))}
+	}
 
 	return payload
 }
 
-func createOpenAIChatCompletionsTestPayload(modelID string, prompt string) map[string]any {
+func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
+	return createOpenAITestPayloadWithOptions(modelID, isOAuth, "", AccountTestOptions{})
+}
+
+func createOpenAIChatCompletionsTestPayload(modelID string, prompt string, opts ...AccountTestOptions) map[string]any {
 	testPrompt := strings.TrimSpace(prompt)
 	if testPrompt == "" {
 		testPrompt = "hi"
 	}
-
-	return map[string]any{
+	if len(testPrompt) > 64*1024 {
+		testPrompt = testPrompt[:64*1024]
+	}
+	testOpts := firstAccountTestOptions(opts)
+	payload := map[string]any{
 		"model": modelID,
 		"messages": []map[string]any{
 			{
@@ -2922,8 +2959,21 @@ func createOpenAIChatCompletionsTestPayload(modelID string, prompt string) map[s
 				"content": testPrompt,
 			},
 		},
-		"stream": true,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
 	}
+	if testOpts.MaxOutputTokens > 0 {
+		maxTokens := testOpts.MaxOutputTokens
+		if maxTokens > 32768 {
+			maxTokens = 32768
+		}
+		payload["max_tokens"] = maxTokens
+	}
+	switch strings.ToLower(strings.TrimSpace(testOpts.ReasoningEffort)) {
+	case "low", "medium", "high":
+		payload["reasoning_effort"] = strings.ToLower(strings.TrimSpace(testOpts.ReasoningEffort))
+	}
+	return payload
 }
 
 // processClaudeStream processes the SSE stream from Claude API
@@ -3035,6 +3085,13 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) error: %s", errorMsg))
 		}
 
+		eventModel := ""
+		if model, ok := data["model"].(string); ok {
+			eventModel = model
+		}
+		if usage, ok := data["usage"].(map[string]any); ok {
+			s.sendEvent(c, TestEvent{Type: "usage", Model: eventModel, Data: usage})
+		}
 		choices, ok := data["choices"].([]any)
 		if !ok {
 			continue
@@ -3115,6 +3172,16 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 			switch response["status"] {
 			case "failed", "cancelled", "incomplete":
 				return s.sendErrorAndEnd(c, "Responses test ended without a successful completion")
+			}
+			if response != nil {
+				event := TestEvent{Type: "usage"}
+				if model, ok := response["model"].(string); ok {
+					event.Model = model
+				}
+				if usage, ok := response["usage"].(map[string]any); ok {
+					event.Data = usage
+				}
+				s.sendEvent(c, event)
 			}
 			// Compatible endpoints sometimes send the full answer only at
 			// completion. Never echo a terminal copy of streamed text.
