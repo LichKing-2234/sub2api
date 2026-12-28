@@ -27,6 +27,13 @@ func scopedAdminAccountDTO(a *service.Account, p adminaccess.Policy) gin.H {
 	result := gin.H{"id": a.ID, "name": a.Name, "notes": a.Notes, "platform": a.Platform, "type": a.Type, "status": a.Status, "schedulable": a.Schedulable, "concurrency": a.Concurrency, "priority": a.Priority, "group_ids": groups, "expires_at": a.ExpiresAt, "rate_limit_reset_at": a.RateLimitResetAt, "overload_until": a.OverloadUntil, "temp_unschedulable_until": a.TempUnschedulableUntil}
 	// 兼容原账户读取结构，仅返回模型映射，凭证及扩展字段继续脱敏。
 	if p.AllowsAccount("accounts.read", resource) {
+		relationships := make([]gin.H, 0, len(groups))
+		for _, relationship := range a.AccountGroups {
+			if slices.Contains(groups, relationship.GroupID) {
+				relationships = append(relationships, gin.H{"group_id": relationship.GroupID, "priority": relationship.Priority})
+			}
+		}
+		result["account_groups"] = relationships
 		mapping := map[string]string{}
 		switch raw := a.Credentials["model_mapping"].(type) {
 		case map[string]string:
@@ -83,6 +90,10 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 		return
 	}
 	path := c.FullPath()
+	// The registered relationship routes do their own narrow authorization.
+	if path == adminaccess.AccountPoolBatchPath || path == adminaccess.AccountPoolCapabilityPath {
+		return
+	}
 	if !strings.HasPrefix(path, "/api/v1/admin/accounts") {
 		return
 	}

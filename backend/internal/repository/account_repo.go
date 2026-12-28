@@ -2069,10 +2069,6 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	if adminaccess.RestrictedFromContext(ctx) != nil {
 		return r.scopedAdminBindGroups(ctx, accountID, groupIDs)
 	}
-	existingGroupIDs, err := r.loadAccountGroupIDs(ctx, accountID)
-	if err != nil {
-		return err
-	}
 	// 使用事务保证删除旧绑定与创建新绑定的原子性
 	tx, err := r.client.Tx(ctx)
 	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
@@ -2086,6 +2082,17 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	} else {
 		// 已处于外部事务中（ErrTxStarted），复用当前 client
 		txClient = r.client
+	}
+	// Serialize the replace-all snapshot with scoped relation batches.
+	// The wildcard delete must start after any earlier batch has committed.
+	if _, err := txClient.ExecContext(ctx, "SELECT id FROM accounts WHERE id = $1 FOR UPDATE", accountID); err != nil {
+		return err
+	}
+	txRepo := *r
+	txRepo.client = txClient
+	existingGroupIDs, err := txRepo.loadAccountGroupIDs(ctx, accountID)
+	if err != nil {
+		return err
 	}
 	if err := lockLiveGroups(ctx, txClient, groupIDs); err != nil {
 		return err

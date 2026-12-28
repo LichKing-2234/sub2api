@@ -1,0 +1,272 @@
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
+	dbgroup "github.com/Wei-Shaw/sub2api/ent/group"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
+
+func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, batch service.AccountPoolBatch) error {
+	principal := adminaccess.RestrictedFromContext(ctx)
+	if principal == nil || principal.KeyID == "" || principal.KeyUpdatedAt.IsZero() ||
+		len(principal.Policy.RulesFor(adminaccess.AccountPoolWrite)) == 0 {
+		return service.ErrAccountPoolScopeDenied
+	}
+	if err := batch.Normalize(); err != nil {
+		return err
+	}
+	// Read committed takes a fresh snapshot after each lock. Bound waits if a
+	// legacy writer holds a join/FK lock in the opposite order.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	client := tx.Client()
+	if _, err := client.ExecContext(ctx, "SET LOCAL lock_timeout = '3s'"); err != nil {
+		return err
+	}
+
+	idempotency, record, replay, err := reserveAccountPoolOperation(ctx, client, principal.KeyID, batch)
+	if err != nil {
+		return err
+	}
+	targets, groupIDs, err := authorizeAccountPoolTargets(ctx, client, principal.Policy, batch)
+	if err != nil {
+		return err
+	}
+	changed := make(map[int64][]int64)
+	if !replay {
+		if err := validateAccountPoolGroups(ctx, client, batch.Platform, groupIDs); err != nil {
+			return err
+		}
+		for _, account := range batch.Accounts {
+			groups, err := applyAccountPoolRelationships(ctx, client, principal.Policy, targets[account.AccountID], account)
+			if err != nil {
+				return err
+			}
+			if len(groups) > 0 {
+				changed[account.AccountID] = groups
+			}
+		}
+		// The response only echoes the caller's operation key, so no response
+		// payload needs to be stored alongside the transactional receipt.
+		if err := idempotency.MarkSucceeded(ctx, record.ID, http.StatusOK, "", time.Now().Add(service.DefaultWriteIdempotencyTTL())); err != nil {
+			return err
+		}
+	}
+	// Serialize credential policy changes, rotation and revocation with commit.
+	// Authentication and IP matching run before the handler. The version check
+	// confirms that credential policy is still the one verified at that point.
+	var keyID string
+	err = scanSingleRow(ctx, client, `
+		SELECT k.id FROM scoped_admin_api_keys k JOIN users u ON u.id = k.created_by
+		WHERE k.id = $1 AND k.updated_at = $2 AND k.enabled
+		  AND k.revoked_at IS NULL AND k.deleted_at IS NULL
+		  AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())
+		  AND u.id = $3 AND u.status = 'active' AND u.role = 'admin' AND u.deleted_at IS NULL
+		FOR SHARE OF k, u`,
+		[]any{principal.KeyID, principal.KeyUpdatedAt, principal.CreatorID}, &keyID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return service.ErrAccountPoolScopeDenied
+	}
+	if err != nil {
+		return err
+	}
+	for _, account := range batch.Accounts {
+		if groups := changed[account.AccountID]; len(groups) > 0 {
+			if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountGroupsChanged, &account.AccountID, nil, buildSchedulerGroupPayload(groups)); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func reserveAccountPoolOperation(ctx context.Context, client *dbent.Client, keyID string, batch service.AccountPoolBatch) (*idempotencyRepository, *service.IdempotencyRecord, bool, error) {
+	fingerprint, err := service.BuildIdempotencyFingerprint("POST", adminaccess.AccountPoolBatchPath, keyID, batch)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	store := &idempotencyRepository{sql: client}
+	record := &service.IdempotencyRecord{
+		Scope:              "admin.account_pool:" + keyID,
+		IdempotencyKeyHash: service.HashIdempotencyKey(batch.OperationKey),
+		RequestFingerprint: fingerprint,
+		Status:             service.IdempotencyStatusProcessing,
+		ExpiresAt:          time.Now().Add(service.DefaultWriteIdempotencyTTL()),
+	}
+	inserted, err := store.CreateProcessing(ctx, record)
+	if err != nil || inserted {
+		return store, record, false, err
+	}
+	existing, err := store.GetByScopeAndKeyHash(ctx, record.Scope, record.IdempotencyKeyHash)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if existing == nil || existing.Status != service.IdempotencyStatusSucceeded {
+		return nil, nil, false, service.ErrAccountPoolUnavailable
+	}
+	if existing.RequestFingerprint != fingerprint {
+		return nil, nil, false, service.ErrAccountPoolConflict
+	}
+	return store, existing, true, nil
+}
+
+// Accounts are locked in ascending ID order, before group and relationship
+// rows. FOR UPDATE also conflicts with the key-share lock taken by the
+// immediate account_groups.account_id foreign key on legacy inserts.
+func authorizeAccountPoolTargets(ctx context.Context, client *dbent.Client, policy adminaccess.Policy, batch service.AccountPoolBatch) (map[int64]adminaccess.Account, []int64, error) {
+	targets := make(map[int64]adminaccess.Account, len(batch.Accounts))
+	var groupIDs []int64
+	for _, account := range batch.Accounts {
+		var platform, kind string
+		var shadow bool
+		err := scanSingleRow(ctx, client, `
+			SELECT platform, type, parent_account_id IS NOT NULL
+			FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+			[]any{account.AccountID}, &platform, &kind, &shadow)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, service.ErrAccountPoolScopeDenied
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if platform != batch.Platform || shadow ||
+			!allowsAccountPoolGroup(policy, platform, kind, account.RequiredGroupID) {
+			return nil, nil, service.ErrAccountPoolScopeDenied
+		}
+		for _, edit := range account.Edits {
+			if !allowsAccountPoolGroup(policy, platform, kind, edit.GroupID) {
+				return nil, nil, service.ErrAccountPoolScopeDenied
+			}
+			groupIDs = append(groupIDs, edit.GroupID)
+		}
+		var hasShadows bool
+		err = scanSingleRow(ctx, client, `
+			SELECT EXISTS (SELECT 1 FROM accounts
+			WHERE parent_account_id = $1 AND deleted_at IS NULL)`,
+			[]any{account.AccountID}, &hasShadows)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hasShadows {
+			return nil, nil, service.ErrAccountPoolScopeDenied
+		}
+		targets[account.AccountID] = adminaccess.Account{ID: account.AccountID, Platform: platform, Type: kind}
+		groupIDs = append(groupIDs, account.RequiredGroupID)
+	}
+	return targets, uniquePositiveInt64s(groupIDs), nil
+}
+
+func allowsAccountPoolGroup(policy adminaccess.Policy, platform, kind string, groupID int64) bool {
+	// Evaluate the explicit target under one complete rule. The real anchor
+	// membership is proved separately under its join-row lock, so a move can
+	// be authorized by separate source and destination rules.
+	resource := adminaccess.Account{Platform: platform, Type: kind, GroupIDs: []int64{groupID}}
+	return policy.AllowsGroup(adminaccess.AccountPoolWrite, resource, groupID)
+}
+
+func validateAccountPoolGroups(ctx context.Context, client *dbent.Client, platform string, groupIDs []int64) error {
+	if err := lockLiveGroups(ctx, client, groupIDs); err != nil {
+		if errors.Is(err, service.ErrGroupNotFound) {
+			return service.ErrAccountPoolStale
+		}
+		return err
+	}
+	count, err := client.Group.Query().Where(
+		dbgroup.IDIn(groupIDs...), dbgroup.PlatformEQ(platform), dbgroup.StatusEQ(service.StatusActive),
+	).Count(ctx)
+	if err != nil {
+		return err
+	}
+	if count != len(groupIDs) {
+		return service.ErrAccountPoolInvalid
+	}
+	return nil
+}
+
+func applyAccountPoolRelationships(ctx context.Context, client *dbent.Client, policy adminaccess.Policy, target adminaccess.Account, account service.AccountPoolAccount) ([]int64, error) {
+	// Lock the anchor and existing relations, including unchanged memberships
+	// needed to prove the account will remain in a group. Legacy deletes and
+	// in-place updates take these same tuple locks.
+	current, err := client.AccountGroup.Query().Where(dbaccountgroup.AccountIDEQ(account.AccountID)).
+		Order(dbaccountgroup.ByGroupID()).ForUpdate().All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	priorities := make(map[int64]int, len(current))
+	for _, relationship := range current {
+		priorities[relationship.GroupID] = relationship.Priority
+	}
+	if _, ok := priorities[account.RequiredGroupID]; !ok {
+		for _, relationship := range current {
+			target.GroupIDs = append(target.GroupIDs, relationship.GroupID)
+		}
+		if len(target.GroupIDs) == 0 || !policy.AllowsAccount(adminaccess.AccountPoolWrite, target) {
+			return nil, service.ErrAccountPoolScopeDenied
+		}
+		return nil, service.ErrAccountPoolStale
+	}
+	expected := make(map[int64]int, len(account.Expected))
+	for _, relationship := range account.Expected {
+		expected[relationship.GroupID], _ = strconv.Atoi(string(relationship.Priority))
+	}
+	changed := make([]int64, 0, len(account.Edits))
+	remaining := len(current)
+	for _, edit := range account.Edits {
+		before, bound := priorities[edit.GroupID]
+		want, expectedBound := expected[edit.GroupID]
+		if bound != expectedBound || (bound && before != want) {
+			return nil, service.ErrAccountPoolStale
+		}
+		var priority *int
+		if err := json.Unmarshal(edit.Priority, &priority); err != nil {
+			return nil, err
+		}
+		if (!bound && priority == nil) || (bound && priority != nil && before == *priority) {
+			continue
+		}
+		if err := writeAccountPoolRelationship(ctx, client, account.AccountID, edit.GroupID, bound, priority); err != nil {
+			return nil, err
+		}
+		switch {
+		case priority == nil:
+			remaining--
+		case !bound:
+			remaining++
+		}
+		changed = append(changed, edit.GroupID)
+	}
+	if remaining == 0 {
+		// Removing the final link puts the account in Relay's ungrouped
+		// scheduling pool, outside the scope of a group representative.
+		return nil, service.ErrAccountPoolScopeDenied
+	}
+	return changed, nil
+}
+
+func writeAccountPoolRelationship(ctx context.Context, client *dbent.Client, accountID, groupID int64, bound bool, priority *int) error {
+	switch {
+	case priority == nil:
+		_, err := client.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(accountID), dbaccountgroup.GroupIDEQ(groupID)).Exec(ctx)
+		return err
+	case bound:
+		_, err := client.AccountGroup.Update().Where(dbaccountgroup.AccountIDEQ(accountID), dbaccountgroup.GroupIDEQ(groupID)).SetPriority(*priority).Save(ctx)
+		return err
+	default:
+		return client.AccountGroup.Create().SetAccountID(accountID).SetGroupID(groupID).SetPriority(*priority).Exec(ctx)
+	}
+}

@@ -1,0 +1,149 @@
+//go:build unit
+
+package routes
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/handler"
+	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+type accountPoolRouteAPI struct {
+	service.AdminService
+	calls       int
+	legacyCalls int
+}
+
+func (api *accountPoolRouteAPI) CommitAccountPoolRelationships(_ context.Context, batch service.AccountPoolBatch) error {
+	if err := batch.Normalize(); err != nil {
+		return err
+	}
+	api.calls++
+	switch batch.OperationKey {
+	case "stale":
+		return service.ErrAccountPoolStale
+	case "conflict":
+		return service.ErrAccountPoolConflict
+	case "denied":
+		return service.ErrAccountPoolScopeDenied
+	case "unavailable":
+		return errors.New("private database details")
+	default:
+		return nil
+	}
+}
+
+func (api *accountPoolRouteAPI) UpdateAccount(_ context.Context, id int64, _ *service.UpdateAccountInput) (*service.Account, error) {
+	api.legacyCalls++
+	return &service.Account{ID: id}, nil
+}
+
+func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	keys := &scopedRouteKeys{}
+	settings := service.NewSettingService(nil, nil)
+	settings.SetScopedAdminKeyRepository(keys)
+	users := service.NewUserService(&scopedRouteUsers{}, nil, nil, nil)
+	auth := middleware.NewAdminAuthMiddleware(nil, users, settings, nil)
+	api := &accountPoolRouteAPI{}
+	h := adminhandler.NewAccountHandler(api, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	pass := func(c *gin.Context) { c.Next() }
+	// Exercise the normal restricted-key authentication path. Inject a
+	// successfully authenticated browser administrator for legacy routing.
+	registerAuth := middleware.AdminAuthMiddleware(func(c *gin.Context) {
+		if c.GetHeader("Authorization") == "Bearer test-admin" {
+			c.Next()
+			return
+		}
+		auth(c)
+	})
+	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{Account: h}},
+		registerAuth, middleware.AuditLogMiddleware(pass), middleware.StepUpAuthMiddleware(pass), nil, nil)
+
+	request := func(method, path, body, key string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if key == "browser" {
+			req.Header.Set("Authorization", "Bearer test-admin")
+		} else if key != "" {
+			req.Header.Set("x-api-key", key)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	const valid = `{"operation_key":"op","platform":"openai","accounts":[{"account_id":65,"required_group_id":1,"expected":[],"edits":[{"group_id":2,"priority":7}]}]}`
+	for _, permission := range []string{"accounts.groups", adminaccess.AccountPoolWrite} {
+		policy := adminaccess.Policy{Rules: []adminaccess.Rule{{
+			Permissions: []string{permission}, GroupIDs: []int64{1, 2}, AccountTypes: []string{"apikey"}, Platforms: []string{"openai"},
+		}}}
+		key, _, err := settings.CreateScopedAdminKey(context.Background(), service.ScopedAdminKeyInput{Name: "Pool test", Enabled: true, Policy: policy}, 9)
+		require.NoError(t, err)
+		capability := request(http.MethodGet, adminaccess.AccountPoolCapabilityPath, "", key)
+		batch := request(http.MethodPost, adminaccess.AccountPoolBatchPath, valid, key)
+		if permission == "accounts.groups" {
+			require.Equal(t, http.StatusForbidden, capability.Code)
+			require.Equal(t, http.StatusForbidden, batch.Code)
+			require.Contains(t, batch.Body.String(), `"reason":"ACCOUNT_POOL_SCOPE_DENIED"`)
+			require.Zero(t, api.calls)
+			continue
+		}
+		require.Equal(t, http.StatusOK, capability.Code)
+		require.JSONEq(t, `{"code":0,"message":"success","data":{"version":1}}`, capability.Body.String())
+		require.Equal(t, http.StatusOK, batch.Code)
+		require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op"}}`, batch.Body.String())
+		require.Equal(t, 1, api.calls, "capability cannot invoke a write")
+		rejectedLegacy := request(http.MethodPut, "/api/v1/admin/accounts/65", `{"group_ids":[1,2]}`, key)
+		require.Equal(t, http.StatusForbidden, rejectedLegacy.Code)
+		for _, body := range []string{
+			strings.Replace(valid, `,"priority":7`, "", 1),
+			strings.Replace(valid, `"priority":7`, `"priority":2147483648`, 1),
+			strings.Replace(valid, `"priority":7`, `"priority":3.14`, 1),
+			strings.Replace(valid, `"group_id":2`, `"group_id":2,"credentials":{}`, 1),
+			strings.Replace(valid, `"expected":[]`, `"expected":[{"group_id":3,"priority":9}]`, 1),
+			strings.Replace(valid, `"expected":[]`, `"expected":null`, 1),
+			strings.Replace(valid, `"expected":[]`, `"expected":[{"group_id":2,"priority":null}]`, 1),
+			strings.Replace(valid, `"edits":[{"group_id":2,"priority":7}]`, `"edits":[{"group_id":2,"priority":7},{"group_id":2,"priority":8}]`, 1),
+			strings.Replace(valid, `"operation_key":`, `"actor":"staff","operation_key":`, 1),
+			valid + `{}`,
+		} {
+			w := request(http.MethodPost, adminaccess.AccountPoolBatchPath, body, key)
+			require.Equal(t, http.StatusUnprocessableEntity, w.Code, body)
+			require.Contains(t, w.Body.String(), `"reason":"ACCOUNT_POOL_INVALID"`)
+		}
+		require.Equal(t, 1, api.calls)
+		for _, tc := range []struct {
+			key, reason string
+			status      int
+		}{
+			{"stale", "ACCOUNT_POOL_STALE", http.StatusConflict},
+			{"conflict", "ACCOUNT_POOL_OPERATION_CONFLICT", http.StatusConflict},
+			{"denied", "ACCOUNT_POOL_SCOPE_DENIED", http.StatusForbidden},
+			{"unavailable", "ACCOUNT_POOL_UNAVAILABLE", http.StatusServiceUnavailable},
+		} {
+			w := request(http.MethodPost, adminaccess.AccountPoolBatchPath, strings.Replace(valid, `"op"`, `"`+tc.key+`"`, 1), key)
+			require.Equal(t, tc.status, w.Code)
+			require.Contains(t, w.Body.String(), tc.reason)
+			require.NotContains(t, w.Body.String(), "private database details")
+		}
+	}
+	require.Zero(t, api.legacyCalls)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, adminaccess.AccountPoolBatchPath, valid, "").Code)
+	require.Equal(t, http.StatusForbidden, request(http.MethodPost, adminaccess.AccountPoolBatchPath, valid, "browser").Code)
+	require.Equal(t, http.StatusOK, request(http.MethodPut, "/api/v1/admin/accounts/65", `{"group_ids":[1,2]}`, "browser").Code)
+	require.Equal(t, 1, api.legacyCalls)
+}

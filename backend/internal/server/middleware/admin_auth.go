@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -248,7 +249,7 @@ func authenticateScopedAdminRequest(c *gin.Context, key string, settings *servic
 		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
 		return
 	}
-	principal := &adminaccess.Principal{KeyID: item.ID, KeyName: item.Name, CreatorID: item.CreatedBy, Policy: item.Policy}
+	principal := &adminaccess.Principal{KeyID: item.ID, KeyUpdatedAt: item.UpdatedAt, KeyName: item.Name, CreatorID: item.CreatedBy, Policy: item.Policy}
 	c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), principal))
 	c.Set(string(ContextKeyUser), AuthSubject{UserID: user.ID, Concurrency: user.Concurrency})
 	c.Set(string(ContextKeyUserRole), user.Role)
@@ -257,6 +258,11 @@ func authenticateScopedAdminRequest(c *gin.Context, key string, settings *servic
 	c.Set(auditCtxKeySkip, true)
 	if strings.Contains(c.FullPath(), "/settings/admin-api-key") || !adminaccess.RouteAllowed(item.Policy, c.Request.Method, c.FullPath()) {
 		c.Set("admin_key_denial_reason", "permission_denied")
+		if c.FullPath() == adminaccess.AccountPoolBatchPath || c.FullPath() == adminaccess.AccountPoolCapabilityPath {
+			c.Abort()
+			response.ErrorFrom(c, service.ErrAccountPoolScopeDenied)
+			return
+		}
 		AbortWithError(c, 403, "FORBIDDEN", "管理密钥未获此操作权限")
 		return
 	}
@@ -269,6 +275,9 @@ func recordAdminKeyRequest(c *gin.Context, audit *service.AuditLogService, item 
 	entry := &service.AuditLog{CreatedAt: time.Now().UTC(), AuthMethod: service.AuditAuthMethodAdminAPIKey, Action: "admin.api_key.request", Method: c.Request.Method, Path: c.Request.URL.Path, StatusCode: c.Writer.Status(), ClientIP: SecurityClientIP(c), UserAgent: c.Request.UserAgent()}
 	if item != nil {
 		entry.Extra = map[string]any{"admin_key_id": item.ID, "admin_key_name": item.Name, "full_access": item.Policy.FullAccess}
+		if operationHash := c.GetString("admin_key_operation_key_hash"); operationHash != "" {
+			entry.Extra["operation_key_hash"] = operationHash
+		}
 		uid := item.CreatedBy
 		entry.ActorUserID = &uid
 	}
