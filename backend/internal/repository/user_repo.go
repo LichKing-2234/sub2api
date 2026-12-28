@@ -543,7 +543,7 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 		userCtx = mixins.SkipSoftDelete(ctx)
 	}
 
-	q := r.client.User.Query()
+	q := clientFromContext(ctx, r.client).User.Query()
 
 	if filters.Status != "" {
 		q = q.Where(dbuser.StatusEQ(filters.Status))
@@ -628,7 +628,7 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 	shouldLoadSubscriptions := filters.IncludeSubscriptions == nil || *filters.IncludeSubscriptions
 	if shouldLoadSubscriptions {
 		// Batch load active subscriptions with groups to avoid N+1.
-		subs, err := r.client.UserSubscription.Query().
+		subs, err := clientFromContext(ctx, r.client).UserSubscription.Query().
 			Where(
 				usersubscription.UserIDIn(userIDs...),
 				usersubscription.StatusEQ(service.SubscriptionStatusActive),
@@ -787,7 +787,8 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 	if len(userIDs) == 0 {
 		return result, nil
 	}
-	if r.sql == nil {
+	exec := sqlExecutorFromContext(ctx, r.sql)
+	if exec == nil {
 		return nil, fmt.Errorf("sql executor is not configured")
 	}
 
@@ -810,7 +811,7 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 		) AS latest
 	`
 
-	rows, err := r.sql.QueryContext(ctx, query, pq.Array(userIDs))
+	rows, err := exec.QueryContext(ctx, query, pq.Array(userIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -890,7 +891,7 @@ func (r *userRepository) filterUsersByAttributes(ctx context.Context, attrs map[
 	)
 	args = append(args, len(attrs))
 
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := sqlExecutorFromContext(ctx, r.sql).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1532,7 +1533,7 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 		return out, nil
 	}
 
-	rows, err := r.client.UserAllowedGroup.Query().
+	rows, err := clientFromContext(ctx, r.client).UserAllowedGroup.Query().
 		Where(userallowedgroup.UserIDIn(userIDs...)).
 		All(ctx)
 	if err != nil {

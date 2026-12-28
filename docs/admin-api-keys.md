@@ -35,6 +35,7 @@
 | `accounts.stats.read` | 单个/批量今日统计与历史统计，包含请求数、Token 和费用 |
 | `accounts.options.write` | 创建 OpenAI OAuth 账户时写入已列明的身份和连接选项 |
 | `accounts.rate.write` | 创建/修改账户计费倍率 |
+| `accounts.group_relationships.write` | 批量提交已审阅的账户池关系及组内优先级 |
 | `groups.list.read` | 所选分组的 ID、名称、平台与状态，不含费率或模型配置 |
 | `groups.capacity.read` | 所选启用分组的容量；统计整个分组，不按账户类型裁剪 |
 | `openai.quota.read` | OpenAI 额度、点数及重置次数查询和展示快照刷新 |
@@ -65,6 +66,105 @@
 `all_groups` 包含未来新增的分组，但不自动包含未分组账户。新建账户的每个目标分组、以及调整关联时新增或移除的目标分组，还必须通过对应操作的分组检查。
 
 **共享账户仍是一个账户资源。** 账户关联多个分组时，命中其中一个授权分组可能允许对该账户执行已授权操作。改凭证、改状态、刷新或删除会影响所有使用该账户的分组。界面会明确提示这一点；请按共享影响授予操作。受限账户响应只返回允许读取的分组关联，不代表该账户没有其他关联。
+
+## 账户池关系批量提交
+
+AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay 分组映射，校验锚点和每个编辑组，再用专用受限密钥调用 Relay。Relay 验证该凭据对锚点及每个编辑组的范围，逐组匹配账户类型和平台。Directory 同步、账号状态、部门映射和 Provider 配置的权威状态由 AE 及其 Directory 来源持有。Relay 的账户、分组和密钥验证覆盖本地事务。浏览器只调用 AE，Relay 管理密钥保存在 AE 服务端。
+
+先用专用受限密钥读取 `GET /api/v1/admin/accounts/group-relationships/capability`。本轮 AE 要求版本 1、本地订阅保护、持久回执标记、数据库持久标识及当前受限密钥 ID。
+
+```json
+{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true,"durable_pool_receipts":true,"authority_id":"492ee181-7f74-437c-8248-37260cea918e","relay_key_id":"2bc41f316d2cf9cda58b1431"}}
+```
+
+使用现有全权读取凭据调用 `GET /api/v1/admin/groups`（也支持 `/groups/all`）、`GET /api/v1/admin/accounts` 和 `GET /api/v1/admin/users?include_subscriptions=true` 时，可为每页附带 `X-Relay-Authority-ID` 预期头。Relay 在同一个只读数据库事务中验证标识并读取分组、账号关系、用户及其订阅。成功页携带同值的响应头。AE 逐页核对标识，遇到缺失或不一致时拒绝派发。未提供该请求头的旧读取继续按原方式执行。
+
+`authority_id` 由 Relay 数据库迁移生成和保存。它与 HTTP origin 无关，多个连接使用同一逻辑数据库时共用标识。恢复到同一逻辑数据源应保留标识，独立克隆投入使用前须为其配置独立标识。相同标识不代表跨页数据版本一致。AE 的委托受理与目录授权仍由 AE 自身的权威数据和事务约束。
+
+使用 `accounts.read` 的受限详情和列表提供 `account_groups`，每项包含 `group_id` 和 `priority`，分组范围与 `group_ids` 一致。提交时仅传实际计划编辑的关系。使用 `POST /api/v1/admin/accounts/group-relationships/batch`，通过 `x-api-key` 认证，内容类型为 `application/json`。
+
+下面的批次将账户 501 在组 11 中的优先级从 17 改为 30，将账户 502 从组 11 移到组 12。若账户 501 也加入组 12，其组 12 的优先级和绑定时间仍按原值保留。凭据对账户 501 只需覆盖组 11，对账户 502 需覆盖组 11 和组 12。
+
+```json
+{
+  "operation_key": "8cc79414-1097-4a2b-a64c-e69cc3c7da05",
+  "authority_id": "492ee181-7f74-437c-8248-37260cea918e",
+  "durable_receipt": true,
+  "platform": "openai",
+  "expected_pool_counts": [{"group_id": 11, "account_count": 12}],
+  "accounts": [
+    {
+      "account_id": 501,
+      "required_group_id": 11,
+      "expected": [{"group_id": 11, "priority": 17}],
+      "edits": [{"group_id": 11, "priority": 30}]
+    },
+    {
+      "account_id": 502,
+      "required_group_id": 11,
+      "expected": [{"group_id": 11, "priority": 23}],
+      "edits": [{"group_id": 11, "priority": null}, {"group_id": 12, "priority": 50}]
+    }
+  ]
+}
+```
+
+- AE 提交携带先前核实的 `authority_id`，并显式启用 `durable_receipt:true`。Relay 在关系写事务内验证数据源。绑定数据源的操作标识使用 UUID 或其他合法的 URL 单段路径字符串。AE 在派发前保存原 POST JSON 字节的 SHA-256 小写十六进制摘要，空白和结尾换行都计入摘要。未启用持久回执的旧提交和回执沿用原格式。
+- `required_group_id` 是代表有权访问且审阅时已绑定的组。事务开始编辑前，Relay 确认该绑定仍存在。批次可移除该锚点并同时保留或增加另一条关系。
+- `expected` 中每项都对应一个 `edits` 项。省略某个编辑组的预期项表示审阅时该关系不存在。新增时可传空数组。编辑项须显式提供 `priority`，使用整数设置组内优先级，使用 `null` 移除关系。与当前状态相同的编辑会跳过关系写入。
+- 一次最多提交 100 个账户和合计 500 项编辑，请求体最多 512 KiB。账户 ID 和组 ID 为正的 JSON int64 数字，优先级为有符号 32 位整数。每个账户和每组预期、编辑各只出现一次。操作标识使用最多 128 字节、无空白的可打印字符串。
+- 可选的 `expected_pool_counts` 给移除操作附加整组容量预期。使用时，每个计划移除已有关系的组恰好提供一项，凭据还须覆盖这些组的 `groups.capacity.read`。计数包括同平台、未软删除的绑定账户，也包括停用和影子账户。Relay 在事务中重新计数。AE 代表流程为每个移除组提供该预期。
+- 账户、锚点和编辑组采用同一个原生平台。锚点和编辑组都须启用。影子账户及其母账户沿用受限写入限制。提交后每个账户至少保留一条绑定，以免进入未分组调度池。移除后原生平台池会为空时，Relay 在同一事务中验证该分组的本地活跃订阅；仍有活跃订阅时拒绝整批提交。
+
+已提交的持久操作及其同内容重放使用 HTTP 200，并返回原操作的证据绑定。
+
+```json
+{"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05","authority_id":"492ee181-7f74-437c-8248-37260cea918e","relay_key_id":"2bc41f316d2cf9cda58b1431","request_sha256":"bab975e45f47a3dbed15f25948280a899554ae05924c7439a4329fefb55f96e3","status":"committed"}}
+```
+
+写入结果未知时，使用提交时相同的受限凭据版本和相同的 `X-Relay-Authority-ID` 请求头调用只读 `GET /api/v1/admin/accounts/group-relationships/operations/:operation_key`。已核实的成功回执只包含操作标识、数据源标识和提交状态。
+
+```json
+{"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05","authority_id":"492ee181-7f74-437c-8248-37260cea918e","status":"committed"}}
+```
+
+受限回执沿用现有写操作幂等保留时间，默认 24 小时。未找到、已过期、旧请求未绑定数据源或凭据版本已变化时返回 404。
+
+### 已确认未提交及管理员恢复
+
+收到 `503 ACCOUNT_POOL_NOT_COMMITTED` 时，标准错误响应的 `metadata` 提供相同的四项操作身份及 `status:not_committed`。进入工作阶段后的部分业务拒绝维持原 HTTP 状态和原因，在已有同样确定证据时附同样的 metadata。AE 只用精确匹配的证据结束已派发操作的占用。普通 503、提交响应丢失、回执缺失或过期仍表示结果未知。
+
+全权 Relay 管理员可只读调用 `GET /api/v1/admin/accounts/group-relationships/recovery`，请求头 `X-Relay-Authority-ID` 必须为原数据源，查询参数为原 `relay_key_id`、`operation_key` 和 `request_sha256`。只有四项都匹配才返回标准成功响应，data 含同样四项以及 `status:committed` 或 `status:not_committed`。受限池密钥无法调用。正常轮换、撤销或通用回执清理后，管理员仍可按原身份查证。旧提交、摘要缺失或没有精确证据时继续保持未知。恢复查询不会派发、取消或修改操作。
+
+持久终态只保存权威标识、原密钥 ID、操作键哈希、请求摘要和终态。成功终态与关系变更和调度 outbox 一起提交。锁冲突只有在回滚到操作保存点成功，并在仍持有操作键锁时成功提交未提交终态，才成为确定结果。同一个操作键的请求随后只能回读或被拒绝。终态不参与通用幂等或审计清理，数据库备份和恢复须和关系数据一起保留。历史异步请求审计缺少事务内绑定，无法回填终态。
+
+| HTTP | `reason` | 含义 |
+| --- | --- | --- |
+| 403 | `ACCOUNT_POOL_SCOPE_DENIED` | 所提交的账户或组超出授权、账户已离开凭据可见范围、密钥已收权，或操作将账户移入未分组池 |
+| 404 | `ACCOUNT_POOL_RECEIPT_UNKNOWN` | 没有可核实且可见的成功回执 |
+| 409 | `ACCOUNT_POOL_AUTHORITY_MISMATCH` | 请求预期与当前 Relay 逻辑数据源不一致 |
+| 409 | `ACCOUNT_POOL_STALE` | 已审阅的绑定、优先级或组池计数与当前事实不符，或者待编辑的组已消失 |
+| 409 | `ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS` | 批次操作会清空仍有本地活跃订阅的原生平台账号池 |
+| 409 | `ACCOUNT_POOL_OPERATION_CONFLICT` | 同一凭据的操作标识已用于另一批成功提交的内容 |
+| 422 | `ACCOUNT_POOL_INVALID` | 请求字段或关系无效，或组未启用、平台不一致 |
+| 503 | `ACCOUNT_POOL_NOT_COMMITTED` | 工作已回滚且同键未提交终态已持久记录 |
+| 503 | `ACCOUNT_POOL_UNAVAILABLE` | 暂不可用或结果未知，无法确认操作终态 |
+
+```json
+{"code":409,"reason":"ACCOUNT_POOL_STALE","message":"已审阅的账户池关系已变化，请刷新后重试"}
+```
+
+错误响应只返回批次级原因。凭据认证和流控仍使用标准管理接口响应。遇到响应丢失或提交结果未知时，AE 查询已受理操作键的回执并保留未知状态。对已确认的预期冲突，AE 刷新事实给用户重新审阅。操作标识按 Relay 密钥 ID 隔离，沿用写操作的幂等保留时间，默认 24 小时。保留期内同内容重放会重新验证 Relay 凭据及账户、分组范围，并返回原成功结果。账户和关系数组的顺序可变。
+
+### 事务及兼容性
+
+Relay 在同一个 PostgreSQL 事务中锁定账户、所提交的活跃分组记录和账户的已有关系。账户锁按 ID 获取。已有关系的行锁与旧写法的删除、更新冲突，账户行锁与关系的即时外键检查冲突。旧 `BindGroups` 在获取账户锁后读取及重建关系，因此可以在批次之前或之后按旧语义执行。锁等待和数据库故障按整批回滚处理。值预期适用于当前存在性与优先级，期间修改再恢复成相同值仍可提交。
+
+附加组池计数的批次先按组 ID 取得事务级 advisory lock，再按固定顺序锁定显式分组。计数组的关系及账号元数据在校验到提交之间保持稳定。若同时移除同组的不同账户，后获得锁的批次会用更新后的计数校验。若旧写已经持有账户锁，计数检查可能暂不可用。
+
+存在移除操作时，Relay 持有相关分组的排他行锁。分组外键使同库的新订阅或转入订阅与此锁串行。批次即将清空某个分组的原生平台池时，Relay 稳定该组的关系和账户平台，并锁住该分组全部已有订阅行，包括未激活、已过期及已软删的行。续期、状态更新和恢复均与订阅行锁冲突。持锁后仅判断是否存在未软删、状态为 `active` 且尚未到期的本地订阅，响应不含订阅内容或数量。锁竞争可返回 503，供重新校验权限后重试。之后单独提交的订阅操作和旧全权管理员关系写仍按各自接口执行。
+
+实际关系变更、调度 outbox 以及幂等回执一并提交。管理密钥的请求审计记录凭据 ID、状态码和操作标识摘要。现有调度 outbox 异步刷新受影响组。旧管理入口继续使用原有账户更新语义。批量入口直接变更关系表，账户字段、用户、订阅和分组配置都保持原值。
 
 ## 分组模型是实际准入限制
 

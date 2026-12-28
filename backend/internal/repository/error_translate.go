@@ -11,6 +11,13 @@ import (
 	"github.com/lib/pq"
 )
 
+func sqlExecutorFromContext(ctx context.Context, fallback sqlExecutor) sqlExecutor {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return tx.Client()
+	}
+	return fallback
+}
+
 // clientFromContext 从 context 中获取事务 client，如果不存在则返回默认 client。
 //
 // 这个辅助函数支持 repository 方法在事务上下文中工作：

@@ -82,9 +82,15 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 	}
 	accounts := make([]service.Account, 0, len(rows))
 	for _, row := range rows {
-		groups, e := r.loadAccountGroupIDs(ctx, row.ID)
+		bindings, e := r.client.AccountGroup.Query().Where(dbaccountgroup.AccountIDEQ(row.ID)).All(ctx)
 		if e != nil {
 			return nil, 0, e
+		}
+		groups := make([]int64, 0, len(bindings))
+		relationships := make([]service.AccountGroup, 0, len(bindings))
+		for _, binding := range bindings {
+			groups = append(groups, binding.GroupID)
+			relationships = append(relationships, service.AccountGroup{GroupID: binding.GroupID, Priority: binding.Priority})
 		}
 		var rawMapping map[string]any
 		mapping := map[string]string{}
@@ -99,7 +105,7 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 		if len(mapping) > 0 {
 			credentials = map[string]any{"model_mapping": mapping}
 		}
-		a := service.Account{ID: row.ID, Name: row.Name, Notes: row.Notes, Platform: row.Platform, Type: row.Type, Status: row.Status, Schedulable: row.Schedulable, Concurrency: row.Concurrency, Priority: row.Priority, GroupIDs: groups, Credentials: credentials, ExpiresAt: row.ExpiresAt, RateLimitResetAt: row.RateLimitResetAt, OverloadUntil: row.OverloadUntil, TempUnschedulableUntil: row.TempUnschedulableUntil}
+		a := service.Account{ID: row.ID, Name: row.Name, Notes: row.Notes, Platform: row.Platform, Type: row.Type, Status: row.Status, Schedulable: row.Schedulable, Concurrency: row.Concurrency, Priority: row.Priority, GroupIDs: groups, AccountGroups: relationships, Credentials: credentials, ExpiresAt: row.ExpiresAt, RateLimitResetAt: row.RateLimitResetAt, OverloadUntil: row.OverloadUntil, TempUnschedulableUntil: row.TempUnschedulableUntil}
 		accounts = append(accounts, a)
 	}
 	// 身份字段只为本页逐行鉴权通过的账户批量投影，不加载完整凭证或 extra。

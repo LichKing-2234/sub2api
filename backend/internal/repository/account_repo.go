@@ -1130,6 +1130,7 @@ func (r *accountRepository) accountListFilteredQuery(ctx context.Context, platfo
 }
 
 func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
+	r = r.accountTransactionScope(ctx)
 	q := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(ctx, platform, accountType, status, search, groupID, privacyMode))
 	// Clone before Count so interceptor-appended predicates (SoftDeleteMixin's
 	// deleted_at IS NULL) don't accumulate on the shared builder and pollute the
@@ -1160,6 +1161,7 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 }
 
 func (r *accountRepository) ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
+	r = r.accountTransactionScope(ctx)
 	accounts, err := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(ctx, platform, accountType, status, search, groupID, privacyMode)).All(ctx)
 	if err != nil {
 		return nil, err
@@ -2069,10 +2071,6 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	if adminaccess.RestrictedFromContext(ctx) != nil {
 		return r.scopedAdminBindGroups(ctx, accountID, groupIDs)
 	}
-	existingGroupIDs, err := r.loadAccountGroupIDs(ctx, accountID)
-	if err != nil {
-		return err
-	}
 	// 使用事务保证删除旧绑定与创建新绑定的原子性
 	tx, err := r.client.Tx(ctx)
 	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
@@ -2086,6 +2084,17 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	} else {
 		// 已处于外部事务中（ErrTxStarted），复用当前 client
 		txClient = r.client
+	}
+	// Serialize the replace-all snapshot with scoped relation batches.
+	// The wildcard delete must start after any earlier batch has committed.
+	if _, err := txClient.ExecContext(ctx, "SELECT id FROM accounts WHERE id = $1 FOR UPDATE", accountID); err != nil {
+		return err
+	}
+	txRepo := *r
+	txRepo.client = txClient
+	existingGroupIDs, err := txRepo.loadAccountGroupIDs(ctx, accountID)
+	if err != nil {
+		return err
 	}
 	if err := lockLiveGroups(ctx, txClient, groupIDs); err != nil {
 		return err

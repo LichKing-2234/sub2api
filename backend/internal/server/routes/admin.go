@@ -31,6 +31,7 @@ func RegisterAdminRoutes(
 	admin.Use(gin.HandlerFunc(auditLog))
 	admin.Use(middleware.AdminComplianceGuard(settingService))
 	// 受限密钥的账户操作走独立资源校验，普通管理员保持原处理器。
+	admin.Use(h.Admin.Account.AccountPoolAuthorityRead)
 	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	{
 		// 部署与运营合规确认
@@ -364,6 +365,10 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 	accounts := admin.Group("/accounts")
 	{
 		accounts.GET("", h.Admin.Account.List)
+		accounts.GET("/group-relationships/capability", h.Admin.Account.AccountPoolRelationships)
+		accounts.POST("/group-relationships/batch", h.Admin.Account.AccountPoolRelationships)
+		accounts.GET("/group-relationships/operations/:operation_key", h.Admin.Account.AccountPoolRelationships)
+		accounts.GET("/group-relationships/recovery", h.Admin.Account.AccountPoolRecovery)
 		accounts.GET("/upstream-billing-rates", h.Admin.Account.GetUpstreamBillingRates)
 		accounts.GET("/upstream-billing-probe/settings", h.Admin.Account.GetUpstreamBillingProbeSettings)
 		accounts.PUT("/upstream-billing-probe/settings", h.Admin.Account.UpdateUpstreamBillingProbeSettings)
