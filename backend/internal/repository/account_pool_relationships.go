@@ -43,13 +43,27 @@ func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	for _, count := range batch.ExpectedPoolCounts {
+		if !principal.Policy.AllowsGroupConfig("groups.capacity.read", count.GroupID, batch.Platform) {
+			return service.ErrAccountPoolScopeDenied
+		}
+		if !replay {
+			// Competing guarded batches wait before locking their accounts.
+			// Tuple and FK locks below also cover legacy relationship writers.
+			if _, err := client.ExecContext(ctx, `
+				SELECT pg_advisory_xact_lock(hashtextextended('scoped_admin_account_pool_group:' || $1::text, 0))
+			`, count.GroupID); err != nil {
+				return err
+			}
+		}
+	}
 	targets, groupIDs, err := authorizeAccountPoolTargets(ctx, client, principal.Policy, batch)
 	if err != nil {
 		return err
 	}
 	changed := make(map[int64][]int64)
 	if !replay {
-		if err := validateAccountPoolGroups(ctx, client, batch.Platform, groupIDs); err != nil {
+		if err := validateAccountPoolGroups(ctx, client, batch, groupIDs); err != nil {
 			return err
 		}
 		for _, account := range batch.Accounts {
@@ -179,21 +193,51 @@ func allowsAccountPoolGroup(policy adminaccess.Policy, platform, kind string, gr
 	return policy.AllowsGroup(adminaccess.AccountPoolWrite, resource, groupID)
 }
 
-func validateAccountPoolGroups(ctx context.Context, client *dbent.Client, platform string, groupIDs []int64) error {
-	if err := lockLiveGroups(ctx, client, groupIDs); err != nil {
+func validateAccountPoolGroups(ctx context.Context, client *dbent.Client, batch service.AccountPoolBatch, groupIDs []int64) error {
+	if err := lockLiveGroupRows(ctx, client, groupIDs, len(batch.ExpectedPoolCounts) > 0); err != nil {
 		if errors.Is(err, service.ErrGroupNotFound) {
 			return service.ErrAccountPoolStale
 		}
 		return err
 	}
 	count, err := client.Group.Query().Where(
-		dbgroup.IDIn(groupIDs...), dbgroup.PlatformEQ(platform), dbgroup.StatusEQ(service.StatusActive),
+		dbgroup.IDIn(groupIDs...), dbgroup.PlatformEQ(batch.Platform), dbgroup.StatusEQ(service.StatusActive),
 	).Count(ctx)
 	if err != nil {
 		return err
 	}
 	if count != len(groupIDs) {
 		return service.ErrAccountPoolInvalid
+	}
+	for _, expected := range batch.ExpectedPoolCounts {
+		if err := verifyAccountPoolCount(ctx, client, batch.Platform, expected); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyAccountPoolCount(ctx context.Context, client *dbent.Client, platform string, expected service.AccountPoolCount) error {
+	// Exclusive group locking blocks inserts at the group FK. Lock all
+	// existing join rows against deletes and stabilize platform/deletion
+	// state of each existing member. A busy legacy account writer can hold
+	// its parent row before asking for the group lock; NOWAIT avoids a cycle.
+	var actual int64
+	err := scanSingleRow(ctx, client, `
+		SELECT COUNT(*) FILTER (WHERE counted)
+		FROM (
+			SELECT a.deleted_at IS NULL AND a.platform = $2 AS counted
+			FROM account_groups ag JOIN accounts a ON a.id = ag.account_id
+			WHERE ag.group_id = $1
+			ORDER BY ag.account_id
+			FOR UPDATE OF ag NOWAIT FOR SHARE OF a NOWAIT
+		) AS locked_members`,
+		[]any{expected.GroupID, platform}, &actual)
+	if err != nil {
+		return err
+	}
+	if actual != *expected.AccountCount {
+		return service.ErrAccountPoolStale
 	}
 	return nil
 }

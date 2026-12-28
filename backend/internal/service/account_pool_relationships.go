@@ -23,9 +23,15 @@ var (
 )
 
 type AccountPoolBatch struct {
-	OperationKey string               `json:"operation_key"`
-	Platform     string               `json:"platform"`
-	Accounts     []AccountPoolAccount `json:"accounts"`
+	OperationKey       string               `json:"operation_key"`
+	Platform           string               `json:"platform"`
+	Accounts           []AccountPoolAccount `json:"accounts"`
+	ExpectedPoolCounts []AccountPoolCount   `json:"expected_pool_counts,omitempty"`
+}
+
+type AccountPoolCount struct {
+	GroupID      int64  `json:"group_id"`
+	AccountCount *int64 `json:"account_count"`
 }
 
 type AccountPoolAccount struct {
@@ -69,6 +75,10 @@ func (batch *AccountPoolBatch) Normalize() error {
 	batch.Accounts = slices.Clone(batch.Accounts)
 	slices.SortFunc(batch.Accounts, func(a, b AccountPoolAccount) int { return cmp.Compare(a.AccountID, b.AccountID) })
 	total := 0
+	var removalGroups map[int64]struct{}
+	if len(batch.ExpectedPoolCounts) > 0 {
+		removalGroups = make(map[int64]struct{})
+	}
 	for i := range batch.Accounts {
 		account := &batch.Accounts[i]
 		total += len(account.Edits)
@@ -78,24 +88,39 @@ func (batch *AccountPoolBatch) Normalize() error {
 			return ErrAccountPoolInvalid
 		}
 		account.Edits = slices.Clone(account.Edits)
-		editGroups := make(map[int64]struct{}, len(account.Edits))
+		editGroups := make(map[int64]bool, len(account.Edits))
 		for j := range account.Edits {
 			edit := &account.Edits[j]
 			if _, duplicate := editGroups[edit.GroupID]; duplicate || !edit.normalizePriority(true) {
 				return ErrAccountPoolInvalid
 			}
-			editGroups[edit.GroupID] = struct{}{}
+			editGroups[edit.GroupID] = string(edit.Priority) == "null"
 		}
 		account.Expected = slices.Clone(account.Expected)
 		for j := range account.Expected {
 			expected := &account.Expected[j]
-			if _, ok := editGroups[expected.GroupID]; !ok || !expected.normalizePriority(false) {
+			remove, ok := editGroups[expected.GroupID]
+			if !ok || !expected.normalizePriority(false) {
 				return ErrAccountPoolInvalid
+			}
+			if remove && removalGroups != nil {
+				removalGroups[expected.GroupID] = struct{}{}
 			}
 			delete(editGroups, expected.GroupID)
 		}
 		slices.SortFunc(account.Edits, comparePoolGroups)
 		slices.SortFunc(account.Expected, comparePoolGroups)
+	}
+	if len(batch.ExpectedPoolCounts) != len(removalGroups) {
+		return ErrAccountPoolInvalid
+	}
+	batch.ExpectedPoolCounts = slices.Clone(batch.ExpectedPoolCounts)
+	slices.SortFunc(batch.ExpectedPoolCounts, func(a, b AccountPoolCount) int { return cmp.Compare(a.GroupID, b.GroupID) })
+	for _, count := range batch.ExpectedPoolCounts {
+		if _, ok := removalGroups[count.GroupID]; !ok || count.AccountCount == nil || *count.AccountCount < 1 {
+			return ErrAccountPoolInvalid
+		}
+		delete(removalGroups, count.GroupID)
 	}
 	return nil
 }

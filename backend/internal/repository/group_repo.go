@@ -33,6 +33,10 @@ type groupRepository struct {
 // protocol as guarded group deletion. FOR SHARE conflicts with the deleter's
 // FOR UPDATE lock, and READ COMMITTED rechecks deleted_at after any wait.
 func lockLiveGroups(ctx context.Context, exec sqlExecutor, groupIDs []int64) error {
+	return lockLiveGroupRows(ctx, exec, groupIDs, false)
+}
+
+func lockLiveGroupRows(ctx context.Context, exec sqlExecutor, groupIDs []int64, exclusive bool) error {
 	if len(groupIDs) == 0 {
 		return nil
 	}
@@ -40,11 +44,15 @@ func lockLiveGroups(ctx context.Context, exec sqlExecutor, groupIDs []int64) err
 	for _, id := range groupIDs {
 		unique[id] = struct{}{}
 	}
+	lockMode := "FOR SHARE"
+	if exclusive {
+		lockMode = "FOR UPDATE"
+	}
 	rows, err := exec.QueryContext(ctx, `/* account_group_live_group_lock */
 		SELECT id FROM groups
 		WHERE id = ANY($1) AND deleted_at IS NULL
 		ORDER BY id
-		FOR SHARE`, pq.Array(groupIDs))
+		`+lockMode, pq.Array(groupIDs))
 	if err != nil {
 		return err
 	}

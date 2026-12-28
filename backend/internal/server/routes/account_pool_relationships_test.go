@@ -119,6 +119,8 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 			strings.Replace(valid, `"expected":[]`, `"expected":[{"group_id":2,"priority":null}]`, 1),
 			strings.Replace(valid, `"edits":[{"group_id":2,"priority":7}]`, `"edits":[{"group_id":2,"priority":7},{"group_id":2,"priority":8}]`, 1),
 			strings.Replace(valid, `"operation_key":`, `"actor":"staff","operation_key":`, 1),
+			strings.Replace(valid, `"operation_key":`, `"expected_pool_counts":[{"group_id":2,"account_count":1}],"operation_key":`, 1),
+			`{"operation_key":"op","platform":"openai","expected_pool_counts":[{"group_id":2}],"accounts":[{"account_id":65,"required_group_id":1,"expected":[{"group_id":2,"priority":7}],"edits":[{"group_id":2,"priority":null}]}]}`,
 			valid + `{}`,
 		} {
 			w := request(http.MethodPost, adminaccess.AccountPoolBatchPath, body, key)

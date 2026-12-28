@@ -238,6 +238,51 @@ func TestAccountPoolRelationshipsSerializesWithLegacyTupleDeletion(t *testing.T)
 	pool.requireEvents(id, 1) // Only the legacy deletion published an event.
 }
 
+func TestAccountPoolRelationshipsCompareGroupCountAcrossAccounts(t *testing.T) {
+	pool := newAccountPoolTest(t)
+	credential := pool.keyWithCapacity(pool.a, pool.a)
+	withoutCapacity := pool.key(pool.a)
+	first := pool.account(pool.a, pool.b)
+	second := pool.account(pool.a, pool.b)
+	// Legacy mixed-platform memberships can coexist. Only native-platform
+	// non-deleted accounts contribute to the reviewed group count.
+	otherPlatform := pool.accountForPlatform(service.PlatformAnthropic, pool.a)
+	expected := int64(2)
+	makeRemoval := func(key string, id int64) service.AccountPoolBatch {
+		batch := pool.batch(key, makePoolChange(id, pool.a, poolRelation(pool.a, "null"), poolRelation(pool.a, "17")))
+		batch.ExpectedPoolCounts = []service.AccountPoolCount{{GroupID: pool.a, AccountCount: &expected}}
+		return batch
+	}
+	removeFirst := makeRemoval("guarded-first", first)
+	removeSecond := makeRemoval("guarded-second", second)
+	require.ErrorIs(t, withoutCapacity.commit(removeFirst), service.ErrAccountPoolScopeDenied)
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, batch := range []service.AccountPoolBatch{removeFirst, removeSecond} {
+		go func() {
+			<-start
+			results <- credential.commit(batch)
+		}()
+	}
+	close(start)
+	firstResult, secondResult := <-results, <-results
+	if firstResult != nil {
+		firstResult, secondResult = secondResult, firstResult
+	}
+	require.NoError(t, firstResult)
+	require.ErrorIs(t, secondResult, service.ErrAccountPoolStale)
+	var remaining int
+	require.NoError(t, integrationDB.QueryRow(`
+		SELECT COUNT(*) FROM account_groups WHERE group_id=$1 AND account_id IN ($2, $3)`, pool.a, first, second).Scan(&remaining))
+	require.Equal(t, 1, remaining)
+	pool.requireRelations(otherPlatform, map[int64]int{pool.a: 17})
+	require.NoError(t, integrationDB.QueryRow(`
+		SELECT COUNT(*) FROM scheduler_outbox WHERE event_type=$1 AND account_id IN ($2, $3)`,
+		service.SchedulerOutboxEventAccountGroupsChanged, first, second).Scan(&remaining))
+	require.Equal(t, 1, remaining)
+}
+
 type accountPoolTest struct {
 	t    *testing.T
 	repo *accountRepository
@@ -258,7 +303,12 @@ func newAccountPoolTest(t *testing.T) accountPoolTest {
 
 func (p accountPoolTest) account(groups ...int64) int64 {
 	p.t.Helper()
-	account := &service.Account{Name: p.t.Name(), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "isolated-fixture"}}
+	return p.accountForPlatform(service.PlatformOpenAI, groups...)
+}
+
+func (p accountPoolTest) accountForPlatform(platform string, groups ...int64) int64 {
+	p.t.Helper()
+	account := &service.Account{Name: p.t.Name(), Platform: platform, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "isolated-fixture"}}
 	relationships := make([]service.AccountGroup, len(groups))
 	for i, groupID := range groups {
 		relationships[i] = service.AccountGroup{GroupID: groupID, Priority: i + 17}
@@ -282,6 +332,11 @@ func (c accountPoolTestCredential) commit(batch service.AccountPoolBatch) error 
 
 func (p accountPoolTest) key(groups ...int64) accountPoolTestCredential {
 	p.t.Helper()
+	return p.keyWithCapacity(0, groups...)
+}
+
+func (p accountPoolTest) keyWithCapacity(capacityGroup int64, groups ...int64) accountPoolTestCredential {
+	p.t.Helper()
 	ctx := context.Background()
 	client := testEntClient(p.t)
 	user := mustCreateUser(p.t, client, &service.User{Role: service.RoleAdmin})
@@ -290,6 +345,11 @@ func (p accountPoolTest) key(groups ...int64) accountPoolTestCredential {
 		policy.Rules = append(policy.Rules, adminaccess.Rule{
 			Permissions: []string{adminaccess.AccountPoolWrite}, GroupIDs: []int64{groupID},
 			Platforms: []string{service.PlatformOpenAI}, AccountTypes: []string{service.AccountTypeAPIKey},
+		})
+	}
+	if capacityGroup != 0 {
+		policy.Rules = append(policy.Rules, adminaccess.Rule{
+			Permissions: []string{"groups.capacity.read"}, GroupIDs: []int64{capacityGroup}, Platforms: []string{service.PlatformOpenAI},
 		})
 	}
 	keys := NewScopedAdminKeyRepository(integrationDB)
