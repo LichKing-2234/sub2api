@@ -33,6 +33,8 @@ func (api *accountPoolRouteAPI) CommitAccountPoolRelationships(_ context.Context
 	switch batch.OperationKey {
 	case "stale":
 		return service.ErrAccountPoolStale
+	case "active-subscriptions":
+		return service.ErrAccountPoolActiveSubscriptions
 	case "conflict":
 		return service.ErrAccountPoolConflict
 	case "denied":
@@ -103,7 +105,7 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 			continue
 		}
 		require.Equal(t, http.StatusOK, capability.Code)
-		require.JSONEq(t, `{"code":0,"message":"success","data":{"version":1}}`, capability.Body.String())
+		require.JSONEq(t, `{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true}}`, capability.Body.String())
 		require.Equal(t, http.StatusOK, batch.Code)
 		require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op"}}`, batch.Body.String())
 		require.Equal(t, 1, api.calls, "capability cannot invoke a write")
@@ -133,6 +135,7 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 			status      int
 		}{
 			{"stale", "ACCOUNT_POOL_STALE", http.StatusConflict},
+			{"active-subscriptions", "ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS", http.StatusConflict},
 			{"conflict", "ACCOUNT_POOL_OPERATION_CONFLICT", http.StatusConflict},
 			{"denied", "ACCOUNT_POOL_SCOPE_DENIED", http.StatusForbidden},
 			{"unavailable", "ACCOUNT_POOL_UNAVAILABLE", http.StatusServiceUnavailable},

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -62,8 +63,10 @@ func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, 
 		return err
 	}
 	changed := make(map[int64][]int64)
+	var removalGroupIDs []int64
 	if !replay {
-		if err := validateAccountPoolGroups(ctx, client, batch, groupIDs); err != nil {
+		removalGroupIDs = accountPoolRemovalGroups(batch)
+		if err := validateAccountPoolGroups(ctx, client, batch, groupIDs, len(removalGroupIDs) > 0); err != nil {
 			return err
 		}
 		for _, account := range batch.Accounts {
@@ -97,6 +100,9 @@ func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, 
 		return service.ErrAccountPoolScopeDenied
 	}
 	if err != nil {
+		return err
+	}
+	if err := guardAccountPoolSubscriptions(ctx, client, batch.Platform, removalGroupIDs); err != nil {
 		return err
 	}
 	for _, account := range batch.Accounts {
@@ -193,8 +199,28 @@ func allowsAccountPoolGroup(policy adminaccess.Policy, platform, kind string, gr
 	return policy.AllowsGroup(adminaccess.AccountPoolWrite, resource, groupID)
 }
 
-func validateAccountPoolGroups(ctx context.Context, client *dbent.Client, batch service.AccountPoolBatch, groupIDs []int64) error {
-	if err := lockLiveGroupRows(ctx, client, groupIDs, len(batch.ExpectedPoolCounts) > 0); err != nil {
+// A removal with an expected binding must delete that relation or fail its
+// compare-and-set. Removing an expected-absent link cannot change the pool.
+func accountPoolRemovalGroups(batch service.AccountPoolBatch) []int64 {
+	var groups []int64
+	for _, account := range batch.Accounts {
+		for _, edit := range account.Edits {
+			if string(edit.Priority) == "null" && slices.ContainsFunc(account.Expected, func(expected service.AccountPoolRelationship) bool {
+				return expected.GroupID == edit.GroupID
+			}) {
+				groups = append(groups, edit.GroupID)
+			}
+		}
+	}
+	groups = uniquePositiveInt64s(groups)
+	slices.Sort(groups)
+	return groups
+}
+
+func validateAccountPoolGroups(ctx context.Context, client *dbent.Client, batch service.AccountPoolBatch, groupIDs []int64, hasRemovals bool) error {
+	// The exclusive group lock also conflicts with the immediate group FK
+	// check for newly assigned or transferred subscriptions.
+	if err := lockLiveGroupRows(ctx, client, groupIDs, hasRemovals); err != nil {
 		if errors.Is(err, service.ErrGroupNotFound) {
 			return service.ErrAccountPoolStale
 		}
@@ -218,6 +244,17 @@ func validateAccountPoolGroups(ctx context.Context, client *dbent.Client, batch 
 }
 
 func verifyAccountPoolCount(ctx context.Context, client *dbent.Client, platform string, expected service.AccountPoolCount) error {
+	actual, err := lockAccountPoolMembershipCount(ctx, client, platform, expected.GroupID)
+	if err != nil {
+		return err
+	}
+	if actual != *expected.AccountCount {
+		return service.ErrAccountPoolStale
+	}
+	return nil
+}
+
+func lockAccountPoolMembershipCount(ctx context.Context, client *dbent.Client, platform string, groupID int64) (int64, error) {
 	// Exclusive group locking blocks inserts at the group FK. Lock all
 	// existing join rows against deletes and stabilize platform/deletion
 	// state of each existing member. A busy legacy account writer can hold
@@ -232,12 +269,40 @@ func verifyAccountPoolCount(ctx context.Context, client *dbent.Client, platform 
 			ORDER BY ag.account_id
 			FOR UPDATE OF ag NOWAIT FOR SHARE OF a NOWAIT
 		) AS locked_members`,
-		[]any{expected.GroupID, platform}, &actual)
-	if err != nil {
-		return err
-	}
-	if actual != *expected.AccountCount {
-		return service.ErrAccountPoolStale
+		[]any{groupID, platform}, &actual)
+	return actual, err
+}
+
+func guardAccountPoolSubscriptions(ctx context.Context, client *dbent.Client, platform string, groups []int64) error {
+	for _, groupID := range groups {
+		remaining, err := lockAccountPoolMembershipCount(ctx, client, platform, groupID)
+		if err != nil {
+			return err
+		}
+		if remaining != 0 {
+			continue
+		}
+
+		// Materialize and consume all rows under lock. An inactive or
+		// soft-deleted subscription can renew or restore without an FK check.
+		// NOWAIT avoids a lock cycle with writers that lock subscription rows
+		// before an account, user, or group row.
+		var active bool
+		err = scanSingleRow(ctx, client, `
+			WITH locked_subscriptions AS MATERIALIZED (
+				SELECT status, expires_at, deleted_at
+				FROM user_subscriptions WHERE group_id = $1
+				ORDER BY id FOR SHARE NOWAIT
+			)
+			SELECT COALESCE(bool_or(status = $2 AND expires_at > clock_timestamp() AND deleted_at IS NULL), false)
+			FROM locked_subscriptions`,
+			[]any{groupID, service.SubscriptionStatusActive}, &active)
+		if err != nil {
+			return err
+		}
+		if active {
+			return service.ErrAccountPoolActiveSubscriptions
+		}
 	}
 	return nil
 }

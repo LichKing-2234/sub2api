@@ -15,11 +15,12 @@ import (
 )
 
 var (
-	ErrAccountPoolScopeDenied = infraerrors.Forbidden("ACCOUNT_POOL_SCOPE_DENIED", "管理密钥未获本批次的账户池权限")
-	ErrAccountPoolStale       = infraerrors.Conflict("ACCOUNT_POOL_STALE", "已审阅的账户池关系已变化，请刷新后重试")
-	ErrAccountPoolConflict    = infraerrors.Conflict("ACCOUNT_POOL_OPERATION_CONFLICT", "操作标识已用于另一批次")
-	ErrAccountPoolInvalid     = infraerrors.New(http.StatusUnprocessableEntity, "ACCOUNT_POOL_INVALID", "账户池批次或关系无效")
-	ErrAccountPoolUnavailable = infraerrors.ServiceUnavailable("ACCOUNT_POOL_UNAVAILABLE", "账户池提交暂不可用")
+	ErrAccountPoolScopeDenied         = infraerrors.Forbidden("ACCOUNT_POOL_SCOPE_DENIED", "管理密钥未获本批次的账户池权限")
+	ErrAccountPoolActiveSubscriptions = infraerrors.Conflict("ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS", "分组仍有活跃订阅，无法清空账号池")
+	ErrAccountPoolStale               = infraerrors.Conflict("ACCOUNT_POOL_STALE", "已审阅的账户池关系已变化，请刷新后重试")
+	ErrAccountPoolConflict            = infraerrors.Conflict("ACCOUNT_POOL_OPERATION_CONFLICT", "操作标识已用于另一批次")
+	ErrAccountPoolInvalid             = infraerrors.New(http.StatusUnprocessableEntity, "ACCOUNT_POOL_INVALID", "账户池批次或关系无效")
+	ErrAccountPoolUnavailable         = infraerrors.ServiceUnavailable("ACCOUNT_POOL_UNAVAILABLE", "账户池提交暂不可用")
 )
 
 type AccountPoolBatch struct {

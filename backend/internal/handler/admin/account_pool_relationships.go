@@ -25,7 +25,7 @@ func (h *AccountHandler) AccountPoolRelationships(c *gin.Context) {
 		return
 	}
 	if c.Request.Method == http.MethodGet {
-		response.Success(c, gin.H{"version": 1})
+		response.Success(c, gin.H{"version": 1, "local_subscription_guard": true})
 		return
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 512<<10))
