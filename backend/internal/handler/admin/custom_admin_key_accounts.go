@@ -91,7 +91,7 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 	}
 	path := c.FullPath()
 	// The registered relationship routes do their own narrow authorization.
-	if path == adminaccess.AccountPoolBatchPath || path == adminaccess.AccountPoolCapabilityPath {
+	if adminaccess.IsAccountPoolRoute(path) {
 		return
 	}
 	if !strings.HasPrefix(path, "/api/v1/admin/accounts") {

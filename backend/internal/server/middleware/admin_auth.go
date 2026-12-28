@@ -258,7 +258,7 @@ func authenticateScopedAdminRequest(c *gin.Context, key string, settings *servic
 	c.Set(auditCtxKeySkip, true)
 	if strings.Contains(c.FullPath(), "/settings/admin-api-key") || !adminaccess.RouteAllowed(item.Policy, c.Request.Method, c.FullPath()) {
 		c.Set("admin_key_denial_reason", "permission_denied")
-		if c.FullPath() == adminaccess.AccountPoolBatchPath || c.FullPath() == adminaccess.AccountPoolCapabilityPath {
+		if adminaccess.IsAccountPoolRoute(c.FullPath()) {
 			c.Abort()
 			response.ErrorFrom(c, service.ErrAccountPoolScopeDenied)
 			return

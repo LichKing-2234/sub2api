@@ -15,6 +15,8 @@ import (
 )
 
 var (
+	ErrAccountPoolAuthorityMismatch   = infraerrors.Conflict("ACCOUNT_POOL_AUTHORITY_MISMATCH", "Relay 逻辑数据源不一致")
+	ErrAccountPoolReceiptUnknown      = infraerrors.NotFound("ACCOUNT_POOL_RECEIPT_UNKNOWN", "没有可核实的操作回执")
 	ErrAccountPoolScopeDenied         = infraerrors.Forbidden("ACCOUNT_POOL_SCOPE_DENIED", "管理密钥未获本批次的账户池权限")
 	ErrAccountPoolActiveSubscriptions = infraerrors.Conflict("ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS", "分组仍有活跃订阅，无法清空账号池")
 	ErrAccountPoolStale               = infraerrors.Conflict("ACCOUNT_POOL_STALE", "已审阅的账户池关系已变化，请刷新后重试")
@@ -24,6 +26,7 @@ var (
 )
 
 type AccountPoolBatch struct {
+	AuthorityID        string               `json:"authority_id,omitempty"`
 	OperationKey       string               `json:"operation_key"`
 	Platform           string               `json:"platform"`
 	Accounts           []AccountPoolAccount `json:"accounts"`
@@ -67,6 +70,9 @@ func (s *adminServiceImpl) CommitAccountPoolRelationships(ctx context.Context, b
 // Normalize validates the input and gives equivalent requests the same ordering
 // for comparisons and idempotency. An absent expected relation means unbound.
 func (batch *AccountPoolBatch) Normalize() error {
+	if batch.AuthorityID != "" && (!ValidRelayAuthorityID(batch.AuthorityID) || !ValidAccountPoolReceiptKey(batch.OperationKey)) {
+		return ErrAccountPoolInvalid
+	}
 	if len(batch.OperationKey) == 0 || len(batch.OperationKey) > 128 ||
 		strings.ContainsFunc(batch.OperationKey, func(r rune) bool { return !unicode.IsPrint(r) || unicode.IsSpace(r) }) ||
 		!domain.IsConcretePlatform(batch.Platform) ||

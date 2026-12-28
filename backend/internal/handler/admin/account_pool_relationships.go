@@ -24,8 +24,24 @@ func (h *AccountHandler) AccountPoolRelationships(c *gin.Context) {
 		response.ErrorFrom(c, service.ErrAccountPoolUnavailable)
 		return
 	}
-	if c.Request.Method == http.MethodGet {
-		response.Success(c, gin.H{"version": 1, "local_subscription_guard": true})
+	switch c.FullPath() {
+	case adminaccess.AccountPoolCapabilityPath:
+		authority, ok := h.adminService.(service.AccountPoolAuthority)
+		if !ok {
+			response.ErrorFrom(c, service.ErrAccountPoolUnavailable)
+			return
+		}
+		id, err := authority.AccountPoolAuthorityID(ctx)
+		if err != nil {
+			accountPoolResponseError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Header(adminaccess.RelayAuthorityHeader, id)
+		response.Success(c, gin.H{"version": 1, "local_subscription_guard": true, "authority_id": id})
+		return
+	case adminaccess.AccountPoolReceiptPath:
+		h.accountPoolReceipt(c)
 		return
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 512<<10))
@@ -40,14 +56,44 @@ func (h *AccountHandler) AccountPoolRelationships(c *gin.Context) {
 		c.Set("admin_key_operation_key_hash", service.HashIdempotencyKey(batch.OperationKey))
 	}
 	if err := api.CommitAccountPoolRelationships(ctx, batch); err != nil {
-		if infraerrors.Code(err) >= 500 {
-			err = service.ErrAccountPoolUnavailable.WithCause(err)
-		}
-		if infraerrors.Code(err) == http.StatusForbidden {
-			c.Set("admin_key_denial_reason", "account_pool_scope_denied")
-		}
-		response.ErrorFrom(c, err)
+		accountPoolResponseError(c, err)
 		return
 	}
-	response.Success(c, gin.H{"operation_key": batch.OperationKey})
+	data := gin.H{"operation_key": batch.OperationKey}
+	if batch.AuthorityID != "" {
+		c.Header(adminaccess.RelayAuthorityHeader, batch.AuthorityID)
+		data["authority_id"] = batch.AuthorityID
+	}
+	response.Success(c, data)
+}
+
+func (h *AccountHandler) accountPoolReceipt(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	headers := c.Request.Header.Values(adminaccess.RelayAuthorityHeader)
+	if len(headers) != 1 || !service.ValidRelayAuthorityID(headers[0]) {
+		response.ErrorFrom(c, service.ErrAccountPoolInvalid)
+		return
+	}
+	api, ok := h.adminService.(service.AccountPoolAuthority)
+	if !ok {
+		response.ErrorFrom(c, service.ErrAccountPoolUnavailable)
+		return
+	}
+	id, operationKey := headers[0], c.Param("operation_key")
+	if err := api.LookupAccountPoolReceipt(c.Request.Context(), id, operationKey); err != nil {
+		accountPoolResponseError(c, err)
+		return
+	}
+	c.Header(adminaccess.RelayAuthorityHeader, id)
+	response.Success(c, gin.H{"operation_key": operationKey, "authority_id": id, "status": "committed"})
+}
+
+func accountPoolResponseError(c *gin.Context, err error) {
+	if infraerrors.Code(err) >= 500 {
+		err = service.ErrAccountPoolUnavailable.WithCause(err)
+	}
+	if infraerrors.Code(err) == http.StatusForbidden {
+		c.Set("admin_key_denial_reason", "account_pool_scope_denied")
+	}
+	response.ErrorFrom(c, err)
 }

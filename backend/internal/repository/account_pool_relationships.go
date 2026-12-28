@@ -18,9 +18,8 @@ import (
 )
 
 func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, batch service.AccountPoolBatch) error {
-	principal := adminaccess.RestrictedFromContext(ctx)
-	if principal == nil || principal.KeyID == "" || principal.KeyUpdatedAt.IsZero() ||
-		len(principal.Policy.RulesFor(adminaccess.AccountPoolWrite)) == 0 {
+	principal := restrictedAccountPoolPrincipal(ctx)
+	if principal == nil {
 		return service.ErrAccountPoolScopeDenied
 	}
 	if err := batch.Normalize(); err != nil {
@@ -40,6 +39,11 @@ func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, 
 		return err
 	}
 
+	if batch.AuthorityID != "" {
+		if _, err := fetchAccountPoolAuthorityID(ctx, client, batch.AuthorityID, true); err != nil {
+			return err
+		}
+	}
 	idempotency, record, replay, err := reserveAccountPoolOperation(ctx, client, principal.KeyID, batch)
 	if err != nil {
 		return err
@@ -78,28 +82,22 @@ func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, 
 				changed[account.AccountID] = groups
 			}
 		}
-		// The response only echoes the caller's operation key, so no response
-		// payload needs to be stored alongside the transactional receipt.
-		if err := idempotency.MarkSucceeded(ctx, record.ID, http.StatusOK, "", time.Now().Add(service.DefaultWriteIdempotencyTTL())); err != nil {
+		// The receipt is queryable only for a source-bound submission and
+		// under the original verified credential version.
+		var receipt []byte
+		if batch.AuthorityID != "" {
+			receipt, err = json.Marshal(accountPoolReceiptBinding{
+				AuthorityID: batch.AuthorityID, KeyUpdatedAt: principal.KeyUpdatedAt,
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if err := idempotency.MarkSucceeded(ctx, record.ID, http.StatusOK, string(receipt), time.Now().Add(service.DefaultWriteIdempotencyTTL())); err != nil {
 			return err
 		}
 	}
-	// Serialize credential policy changes, rotation and revocation with commit.
-	// Authentication and IP matching run before the handler. The version check
-	// confirms that credential policy is still the one verified at that point.
-	var keyID string
-	err = scanSingleRow(ctx, client, `
-		SELECT k.id FROM scoped_admin_api_keys k JOIN users u ON u.id = k.created_by
-		WHERE k.id = $1 AND k.updated_at = $2 AND k.enabled
-		  AND k.revoked_at IS NULL AND k.deleted_at IS NULL
-		  AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())
-		  AND u.id = $3 AND u.status = 'active' AND u.role = 'admin' AND u.deleted_at IS NULL
-		FOR SHARE OF k, u`,
-		[]any{principal.KeyID, principal.KeyUpdatedAt, principal.CreatorID}, &keyID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return service.ErrAccountPoolScopeDenied
-	}
-	if err != nil {
+	if err := verifyAccountPoolCredential(ctx, client, principal, true); err != nil {
 		return err
 	}
 	if err := guardAccountPoolSubscriptions(ctx, client, batch.Platform, removalGroupIDs); err != nil {
@@ -122,7 +120,7 @@ func reserveAccountPoolOperation(ctx context.Context, client *dbent.Client, keyI
 	}
 	store := &idempotencyRepository{sql: client}
 	record := &service.IdempotencyRecord{
-		Scope:              "admin.account_pool:" + keyID,
+		Scope:              accountPoolReceiptScope(keyID),
 		IdempotencyKeyHash: service.HashIdempotencyKey(batch.OperationKey),
 		RequestFingerprint: fingerprint,
 		Status:             service.IdempotencyStatusProcessing,

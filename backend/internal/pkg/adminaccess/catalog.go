@@ -9,7 +9,13 @@ const (
 	AccountPoolWrite          = "accounts.group_relationships.write"
 	AccountPoolBatchPath      = "/api/v1/admin/accounts/group-relationships/batch"
 	AccountPoolCapabilityPath = "/api/v1/admin/accounts/group-relationships/capability"
+	AccountPoolReceiptPath    = "/api/v1/admin/accounts/group-relationships/operations/:operation_key"
+	RelayAuthorityHeader      = "X-Relay-Authority-ID"
 )
+
+func IsAccountPoolRoute(path string) bool {
+	return path == AccountPoolBatchPath || path == AccountPoolCapabilityPath || path == AccountPoolReceiptPath
+}
 
 type Permission struct {
 	ID       string `json:"id"`
@@ -50,7 +56,7 @@ var definitions = []permissionDefinition{
 	{Permission{"accounts.refresh", "刷新 OAuth 凭证", "账户", "account"}, []string{"POST /accounts/:id/refresh"}},
 	{Permission{"accounts.recover", "清除账户错误与限流状态", "账户", "account"}, []string{"POST /accounts/:id/clear-error"}},
 	{Permission{"accounts.delete", "删除账户（影响共享分组）", "账户", "account"}, []string{"DELETE /accounts/:id"}},
-	{Permission{AccountPoolWrite, "批量调整账户与分组关系及组内优先级", "账户", "account"}, []string{"POST /accounts/group-relationships/batch", "GET /accounts/group-relationships/capability"}},
+	{Permission{AccountPoolWrite, "批量调整账户与分组关系及组内优先级", "账户", "account"}, []string{"POST /accounts/group-relationships/batch", "GET /accounts/group-relationships/capability", "GET /accounts/group-relationships/operations/:operation_key"}},
 	{Permission{"accounts.groups", "调整授权分组关联", "账户", "account"}, []string{"PUT /accounts/:id"}},
 	{Permission{"groups.models.read", "读取所选分组模型白名单与候选 ID", "分组模型", "group"}, []string{"GET /groups", "GET /groups/all", "GET /groups/:id", "GET /groups/:id/model-allowlist-candidates"}},
 	{Permission{"groups.models.write", "编辑所选分组模型白名单（影响整个分组）", "分组模型", "group"}, []string{"PUT /groups/:id"}},

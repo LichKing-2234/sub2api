@@ -1130,6 +1130,7 @@ func (r *accountRepository) accountListFilteredQuery(ctx context.Context, platfo
 }
 
 func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
+	r = r.accountTransactionScope(ctx)
 	q := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(ctx, platform, accountType, status, search, groupID, privacyMode))
 	// Clone before Count so interceptor-appended predicates (SoftDeleteMixin's
 	// deleted_at IS NULL) don't accumulate on the shared builder and pollute the
@@ -1160,6 +1161,7 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 }
 
 func (r *accountRepository) ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
+	r = r.accountTransactionScope(ctx)
 	accounts, err := applyAccountListQuotaFilter(ctx, r.accountListFilteredQuery(ctx, platform, accountType, status, search, groupID, privacyMode)).All(ctx)
 	if err != nil {
 		return nil, err

@@ -19,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testRelayAuthority = "492ee181-7f74-437c-8248-37260cea918e"
+
 type accountPoolRouteAPI struct {
 	service.AdminService
 	calls       int
@@ -51,6 +53,44 @@ func (api *accountPoolRouteAPI) UpdateAccount(_ context.Context, id int64, _ *se
 	return &service.Account{ID: id}, nil
 }
 
+func (*accountPoolRouteAPI) AccountPoolAuthorityID(context.Context) (string, error) {
+	return testRelayAuthority, nil
+}
+
+func (*accountPoolRouteAPI) WithAccountPoolAuthorityRead(ctx context.Context, expected string, run func(context.Context, string)) error {
+	if expected != testRelayAuthority {
+		return service.ErrAccountPoolAuthorityMismatch
+	}
+	run(ctx, expected)
+	return nil
+}
+
+func (*accountPoolRouteAPI) LookupAccountPoolReceipt(_ context.Context, authorityID, operationKey string) error {
+	if authorityID != testRelayAuthority {
+		return service.ErrAccountPoolAuthorityMismatch
+	}
+	if operationKey != "op" {
+		return service.ErrAccountPoolReceiptUnknown
+	}
+	return nil
+}
+
+func (*accountPoolRouteAPI) ListAccounts(context.Context, int, int, string, string, string, string, int64, string, string, string) ([]service.Account, int64, error) {
+	return nil, 0, nil
+}
+
+func (*accountPoolRouteAPI) GetAllGroups(context.Context) ([]service.Group, error) {
+	return nil, nil
+}
+
+func (*accountPoolRouteAPI) ListGroups(context.Context, int, int, string, string, string, *bool, string, string) ([]service.Group, int64, error) {
+	return nil, 0, nil
+}
+
+func (*accountPoolRouteAPI) ListUsers(context.Context, int, int, service.UserListFilters, string, string) ([]service.User, int64, error) {
+	return nil, 0, nil
+}
+
 func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	keys := &scopedRouteKeys{}
@@ -71,16 +111,23 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 		}
 		auth(c)
 	})
-	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{Account: h}},
+	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{
+		Account: h,
+		Group:   adminhandler.NewGroupHandler(api, nil, nil),
+		User:    adminhandler.NewUserHandler(api, nil, nil, nil, nil, nil, nil),
+	}},
 		registerAuth, middleware.AuditLogMiddleware(pass), middleware.StepUpAuthMiddleware(pass), nil, nil)
 
-	request := func(method, path, body, key string) *httptest.ResponseRecorder {
+	request := func(method, path, body, key string, authority ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		if key == "browser" {
 			req.Header.Set("Authorization", "Bearer test-admin")
 		} else if key != "" {
 			req.Header.Set("x-api-key", key)
+		}
+		for _, value := range authority {
+			req.Header.Add(adminaccess.RelayAuthorityHeader, value)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
@@ -89,6 +136,7 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 	}
 
 	const valid = `{"operation_key":"op","platform":"openai","accounts":[{"account_id":65,"required_group_id":1,"expected":[],"edits":[{"group_id":2,"priority":7}]}]}`
+	var poolKey string
 	for _, permission := range []string{"accounts.groups", adminaccess.AccountPoolWrite} {
 		policy := adminaccess.Policy{Rules: []adminaccess.Rule{{
 			Permissions: []string{permission}, GroupIDs: []int64{1, 2}, AccountTypes: []string{"apikey"}, Platforms: []string{"openai"},
@@ -102,10 +150,13 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 			require.Equal(t, http.StatusForbidden, batch.Code)
 			require.Contains(t, batch.Body.String(), `"reason":"ACCOUNT_POOL_SCOPE_DENIED"`)
 			require.Zero(t, api.calls)
+			require.Equal(t, http.StatusForbidden, request(http.MethodGet, strings.Replace(adminaccess.AccountPoolReceiptPath, ":operation_key", "op", 1), "", key, testRelayAuthority).Code)
 			continue
 		}
+		poolKey = key
 		require.Equal(t, http.StatusOK, capability.Code)
-		require.JSONEq(t, `{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true}}`, capability.Body.String())
+		require.Equal(t, testRelayAuthority, capability.Header().Get(adminaccess.RelayAuthorityHeader))
+		require.JSONEq(t, `{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true,"authority_id":"`+testRelayAuthority+`"}}`, capability.Body.String())
 		require.Equal(t, http.StatusOK, batch.Code)
 		require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op"}}`, batch.Body.String())
 		require.Equal(t, 1, api.calls, "capability cannot invoke a write")
@@ -146,6 +197,40 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 			require.NotContains(t, w.Body.String(), "private database details")
 		}
 	}
+	bound := strings.Replace(valid, `"operation_key":`, `"authority_id":"`+testRelayAuthority+`","operation_key":`, 1)
+	submitted := request(http.MethodPost, adminaccess.AccountPoolBatchPath, bound, poolKey)
+	require.Equal(t, http.StatusOK, submitted.Code)
+	require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op","authority_id":"`+testRelayAuthority+`"}}`, submitted.Body.String())
+
+	calls := api.calls
+	receiptPath := strings.Replace(adminaccess.AccountPoolReceiptPath, ":operation_key", "op", 1)
+	receipt := request(http.MethodGet, receiptPath, "", poolKey, testRelayAuthority)
+	require.Equal(t, http.StatusOK, receipt.Code)
+	require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op","authority_id":"`+testRelayAuthority+`","status":"committed"}}`, receipt.Body.String())
+	require.Equal(t, testRelayAuthority, receipt.Header().Get(adminaccess.RelayAuthorityHeader))
+	unknown := request(http.MethodGet, strings.Replace(adminaccess.AccountPoolReceiptPath, ":operation_key", "unknown", 1), "", poolKey, testRelayAuthority)
+	require.Equal(t, http.StatusNotFound, unknown.Code)
+	require.Contains(t, unknown.Body.String(), `"reason":"ACCOUNT_POOL_RECEIPT_UNKNOWN"`)
+	require.Equal(t, http.StatusUnprocessableEntity, request(http.MethodGet, receiptPath, "", poolKey).Code)
+	require.Equal(t, http.StatusForbidden, request(http.MethodGet, receiptPath, "", "browser", testRelayAuthority).Code)
+	require.Equal(t, calls, api.calls, "receipt lookup cannot invoke a write")
+
+	for _, path := range []string{"/api/v1/admin/accounts?platform=openai", "/api/v1/admin/groups?page=2&page_size=200", "/api/v1/admin/groups/all", "/api/v1/admin/users?include_subscriptions=true"} {
+		legacy := request(http.MethodGet, path, "", "browser")
+		require.Equal(t, http.StatusOK, legacy.Code, path)
+		require.Empty(t, legacy.Header().Get(adminaccess.RelayAuthorityHeader), path)
+
+		read := request(http.MethodGet, path, "", "browser", testRelayAuthority)
+		require.Equal(t, http.StatusOK, read.Code, path)
+		require.Equal(t, testRelayAuthority, read.Header().Get(adminaccess.RelayAuthorityHeader), path)
+		require.JSONEq(t, legacy.Body.String(), read.Body.String(), path)
+
+		wrong := request(http.MethodGet, path, "", "browser", "b720e390-7704-4831-a091-546725eeb85c")
+		require.Equal(t, http.StatusConflict, wrong.Code, path)
+		require.Empty(t, wrong.Header().Get(adminaccess.RelayAuthorityHeader), path)
+		require.Contains(t, wrong.Body.String(), `"reason":"ACCOUNT_POOL_AUTHORITY_MISMATCH"`, path)
+	}
+
 	require.Zero(t, api.legacyCalls)
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, adminaccess.AccountPoolBatchPath, valid, "").Code)
 	require.Equal(t, http.StatusForbidden, request(http.MethodPost, adminaccess.AccountPoolBatchPath, valid, "browser").Code)

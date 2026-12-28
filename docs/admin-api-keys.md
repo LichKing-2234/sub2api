@@ -71,7 +71,15 @@
 
 AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay 分组映射，校验锚点和每个编辑组，再用专用受限密钥调用 Relay。Relay 验证该凭据对锚点及每个编辑组的范围，逐组匹配账户类型和平台。Directory 同步、账号状态、部门映射和 Provider 配置的权威状态由 AE 及其 Directory 来源持有。Relay 的账户、分组和密钥验证覆盖本地事务。浏览器只调用 AE，Relay 管理密钥保存在 AE 服务端。
 
-先用同一密钥读取 `GET /api/v1/admin/accounts/group-relationships/capability`。支持本地订阅保护的版本 1 实现返回 `{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true}}`。AE 代表流程同时要求此标记和可验证的委托提交条件。标记仅覆盖处理该写入的 Relay 数据库，目录授权或不同连接的物理数据来源仍需由 AE 部署与授权链路证明。来源或委托条件无法确认时，AE 在转发前拒绝。旧版本仍可使用原管理接口，新的专用权限只开放能力读取和批量提交。
+先用专用受限密钥读取 `GET /api/v1/admin/accounts/group-relationships/capability`。AE 要求版本 1、本地订阅保护标记及数据库持久标识。
+
+```json
+{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true,"authority_id":"492ee181-7f74-437c-8248-37260cea918e"}}
+```
+
+使用现有全权读取凭据调用 `GET /api/v1/admin/groups`（也支持 `/groups/all`）、`GET /api/v1/admin/accounts` 和 `GET /api/v1/admin/users?include_subscriptions=true` 时，可为每页附带 `X-Relay-Authority-ID` 预期头。Relay 在同一个只读数据库事务中验证标识并读取分组、账号关系、用户及其订阅。成功页携带同值的响应头。AE 逐页核对标识，遇到缺失或不一致时拒绝派发。未提供该请求头的旧读取继续按原方式执行。
+
+`authority_id` 由 Relay 数据库迁移生成和保存。它与 HTTP origin 无关，多个连接使用同一逻辑数据库时共用标识。恢复到同一逻辑数据源应保留标识，独立克隆投入使用前须为其配置独立标识。相同标识不代表跨页数据版本一致。AE 的委托受理与目录授权仍由 AE 自身的权威数据和事务约束。
 
 使用 `accounts.read` 的受限详情和列表提供 `account_groups`，每项包含 `group_id` 和 `priority`，分组范围与 `group_ids` 一致。提交时仅传实际计划编辑的关系。使用 `POST /api/v1/admin/accounts/group-relationships/batch`，通过 `x-api-key` 认证，内容类型为 `application/json`。
 
@@ -80,6 +88,7 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 ```json
 {
   "operation_key": "8cc79414-1097-4a2b-a64c-e69cc3c7da05",
+  "authority_id": "492ee181-7f74-437c-8248-37260cea918e",
   "platform": "openai",
   "expected_pool_counts": [{"group_id": 11, "account_count": 12}],
   "accounts": [
@@ -99,6 +108,7 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 }
 ```
 
+- AE 提交必须携带先前核实的 `authority_id`。Relay 在关系写事务内验证该标识。绑定数据源的操作标识应使用 UUID 或其他合法的 URL 单段路径字符串。未携带标识的旧提交仍可使用原请求和响应格式。
 - `required_group_id` 是代表有权访问且审阅时已绑定的组。事务开始编辑前，Relay 确认该绑定仍存在。批次可移除该锚点并同时保留或增加另一条关系。
 - `expected` 中每项都对应一个 `edits` 项。省略某个编辑组的预期项表示审阅时该关系不存在。新增时可传空数组。编辑项须显式提供 `priority`，使用整数设置组内优先级，使用 `null` 移除关系。与当前状态相同的编辑会跳过关系写入。
 - 一次最多提交 100 个账户和合计 500 项编辑，请求体最多 512 KiB。账户 ID 和组 ID 为正的 JSON int64 数字，优先级为有符号 32 位整数。每个账户和每组预期、编辑各只出现一次。操作标识使用最多 128 字节、无空白的可打印字符串。
@@ -108,12 +118,22 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 成功和已提交批次的重放均使用 HTTP 200。
 
 ```json
-{"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05"}}
+{"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05","authority_id":"492ee181-7f74-437c-8248-37260cea918e"}}
 ```
+
+写入结果未知时，使用提交时相同的受限凭据版本和相同的 `X-Relay-Authority-ID` 请求头调用只读 `GET /api/v1/admin/accounts/group-relationships/operations/:operation_key`。已核实的成功回执只包含操作标识、数据源标识和提交状态。
+
+```json
+{"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05","authority_id":"492ee181-7f74-437c-8248-37260cea918e","status":"committed"}}
+```
+
+回执沿用现有写操作幂等保留时间，默认 24 小时。未找到、已过期、旧请求未绑定数据源或凭据版本已变化时返回 404。它表示无法从该查询确认结果，AE 继续保留未知操作涉及的占用。回执查询不会重放提交。这一契约未定义取消。
 
 | HTTP | `reason` | 含义 |
 | --- | --- | --- |
 | 403 | `ACCOUNT_POOL_SCOPE_DENIED` | 所提交的账户或组超出授权、账户已离开凭据可见范围、密钥已收权，或操作将账户移入未分组池 |
+| 404 | `ACCOUNT_POOL_RECEIPT_UNKNOWN` | 没有可核实且可见的成功回执 |
+| 409 | `ACCOUNT_POOL_AUTHORITY_MISMATCH` | 请求预期与当前 Relay 逻辑数据源不一致 |
 | 409 | `ACCOUNT_POOL_STALE` | 已审阅的绑定、优先级或组池计数与当前事实不符，或者待编辑的组已消失 |
 | 409 | `ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS` | 批次操作会清空仍有本地活跃订阅的原生平台账号池 |
 | 409 | `ACCOUNT_POOL_OPERATION_CONFLICT` | 同一凭据的操作标识已用于另一批成功提交的内容 |
@@ -124,7 +144,7 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 {"code":409,"reason":"ACCOUNT_POOL_STALE","message":"已审阅的账户池关系已变化，请刷新后重试"}
 ```
 
-错误响应只返回批次级原因。凭据认证和流控仍使用标准管理接口响应。遇到响应丢失或暂不可用，AE 重新验证用户权限并使用相同操作标识及相同内容重试。对已确认的预期冲突，AE 刷新事实给用户重新审阅。操作标识按 Relay 密钥 ID 隔离，沿用写操作的幂等保留时间，默认 24 小时。保留期内同内容重放会重新验证 Relay 凭据及账户、分组范围，并返回原成功结果。账户和关系数组的顺序可变。
+错误响应只返回批次级原因。凭据认证和流控仍使用标准管理接口响应。遇到响应丢失或提交结果未知时，AE 查询已受理操作键的回执并保留未知状态。对已确认的预期冲突，AE 刷新事实给用户重新审阅。操作标识按 Relay 密钥 ID 隔离，沿用写操作的幂等保留时间，默认 24 小时。保留期内同内容重放会重新验证 Relay 凭据及账户、分组范围，并返回原成功结果。账户和关系数组的顺序可变。
 
 ### 事务及兼容性
 
