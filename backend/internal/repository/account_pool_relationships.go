@@ -44,14 +44,89 @@ func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, 
 			return err
 		}
 	}
+	evidence := service.AccountPoolEvidence{
+		AuthorityID: batch.AuthorityID, OperationKey: batch.OperationKey,
+		RelayKeyID: principal.KeyID, RequestSHA256: batch.RequestSHA256,
+	}
+	// All submissions sharing the existing idempotency namespace participate,
+	// including legacy requests, so a durable terminal result cannot be passed.
+	if _, err := client.ExecContext(ctx, `
+		SELECT pg_advisory_xact_lock(hashtextextended('scoped_admin_account_pool_operation:' || $1 || ':' || $2, 0))
+	`, principal.KeyID, service.HashIdempotencyKey(batch.OperationKey)); err != nil {
+		return err
+	}
+	found, err := findAccountPoolEvidence(ctx, client, principal.KeyID, batch.OperationKey)
+	if err != nil {
+		return err
+	}
+	if found != nil {
+		if !batch.DurableReceipt || !matchesAccountPoolEvidence(found, evidence) {
+			return service.ErrAccountPoolConflict
+		}
+		if err := validateAccountPoolCountScope(principal.Policy, batch); err != nil {
+			return err
+		}
+		if _, _, err := authorizeAccountPoolTargets(ctx, client, principal.Policy, batch); err != nil {
+			return err
+		}
+		if err := verifyAccountPoolCredential(ctx, client, principal, true); err != nil {
+			return err
+		}
+		if found.Status == service.AccountPoolOutcomeNotCommitted {
+			return service.ErrAccountPoolNotCommitted.WithMetadata(found.Metadata())
+		}
+		return tx.Commit()
+	}
+	if !batch.DurableReceipt {
+		if err := applyAccountPoolBatch(ctx, client, principal, batch); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if _, err := client.ExecContext(ctx, "SAVEPOINT account_pool_changes"); err != nil {
+		return err
+	}
+	err = applyAccountPoolBatch(ctx, client, principal, batch)
+	if err != nil {
+		definitive := accountPoolDefinitiveError(err)
+		if definitive == nil {
+			return err
+		}
+		if _, rollbackErr := client.ExecContext(ctx, "ROLLBACK TO SAVEPOINT account_pool_changes"); rollbackErr != nil {
+			return rollbackErr
+		}
+		if credentialErr := verifyAccountPoolCredential(ctx, client, principal, true); credentialErr != nil {
+			return credentialErr
+		}
+		evidence.Status = service.AccountPoolOutcomeNotCommitted
+		if recordErr := recordAccountPoolEvidence(ctx, client, evidence); recordErr != nil {
+			return recordErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+		return definitive.WithMetadata(evidence.Metadata())
+	}
+	evidence.Status = service.AccountPoolOutcomeCommitted
+	if err := recordAccountPoolEvidence(ctx, client, evidence); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func applyAccountPoolBatch(ctx context.Context, client *dbent.Client, principal *adminaccess.Principal, batch service.AccountPoolBatch) error {
 	idempotency, record, replay, err := reserveAccountPoolOperation(ctx, client, principal.KeyID, batch)
 	if err != nil {
 		return err
 	}
+	if replay && batch.DurableReceipt {
+		// A TTL-bound receipt alone cannot attest the original wire digest.
+		return service.ErrAccountPoolUnavailable
+	}
+	if err := validateAccountPoolCountScope(principal.Policy, batch); err != nil {
+		return err
+	}
 	for _, count := range batch.ExpectedPoolCounts {
-		if !principal.Policy.AllowsGroupConfig("groups.capacity.read", count.GroupID, batch.Platform) {
-			return service.ErrAccountPoolScopeDenied
-		}
 		if !replay {
 			// Competing guarded batches wait before locking their accounts.
 			// Tuple and FK locks below also cover legacy relationship writers.
@@ -110,7 +185,16 @@ func (r *accountRepository) CommitAccountPoolRelationships(ctx context.Context, 
 			}
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+func validateAccountPoolCountScope(policy adminaccess.Policy, batch service.AccountPoolBatch) error {
+	for _, count := range batch.ExpectedPoolCounts {
+		if !policy.AllowsGroupConfig("groups.capacity.read", count.GroupID, batch.Platform) {
+			return service.ErrAccountPoolScopeDenied
+		}
+	}
+	return nil
 }
 
 func reserveAccountPoolOperation(ctx context.Context, client *dbent.Client, keyID string, batch service.AccountPoolBatch) (*idempotencyRepository, *service.IdempotencyRecord, bool, error) {

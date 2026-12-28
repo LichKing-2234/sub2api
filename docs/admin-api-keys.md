@@ -71,10 +71,10 @@
 
 AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay 分组映射，校验锚点和每个编辑组，再用专用受限密钥调用 Relay。Relay 验证该凭据对锚点及每个编辑组的范围，逐组匹配账户类型和平台。Directory 同步、账号状态、部门映射和 Provider 配置的权威状态由 AE 及其 Directory 来源持有。Relay 的账户、分组和密钥验证覆盖本地事务。浏览器只调用 AE，Relay 管理密钥保存在 AE 服务端。
 
-先用专用受限密钥读取 `GET /api/v1/admin/accounts/group-relationships/capability`。AE 要求版本 1、本地订阅保护标记及数据库持久标识。
+先用专用受限密钥读取 `GET /api/v1/admin/accounts/group-relationships/capability`。本轮 AE 要求版本 1、本地订阅保护、持久回执标记、数据库持久标识及当前受限密钥 ID。
 
 ```json
-{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true,"authority_id":"492ee181-7f74-437c-8248-37260cea918e"}}
+{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true,"durable_pool_receipts":true,"authority_id":"492ee181-7f74-437c-8248-37260cea918e","relay_key_id":"2bc41f316d2cf9cda58b1431"}}
 ```
 
 使用现有全权读取凭据调用 `GET /api/v1/admin/groups`（也支持 `/groups/all`）、`GET /api/v1/admin/accounts` 和 `GET /api/v1/admin/users?include_subscriptions=true` 时，可为每页附带 `X-Relay-Authority-ID` 预期头。Relay 在同一个只读数据库事务中验证标识并读取分组、账号关系、用户及其订阅。成功页携带同值的响应头。AE 逐页核对标识，遇到缺失或不一致时拒绝派发。未提供该请求头的旧读取继续按原方式执行。
@@ -89,6 +89,7 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 {
   "operation_key": "8cc79414-1097-4a2b-a64c-e69cc3c7da05",
   "authority_id": "492ee181-7f74-437c-8248-37260cea918e",
+  "durable_receipt": true,
   "platform": "openai",
   "expected_pool_counts": [{"group_id": 11, "account_count": 12}],
   "accounts": [
@@ -108,17 +109,17 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 }
 ```
 
-- AE 提交必须携带先前核实的 `authority_id`。Relay 在关系写事务内验证该标识。绑定数据源的操作标识应使用 UUID 或其他合法的 URL 单段路径字符串。未携带标识的旧提交仍可使用原请求和响应格式。
+- AE 提交携带先前核实的 `authority_id`，并显式启用 `durable_receipt:true`。Relay 在关系写事务内验证数据源。绑定数据源的操作标识使用 UUID 或其他合法的 URL 单段路径字符串。AE 在派发前保存原 POST JSON 字节的 SHA-256 小写十六进制摘要，空白和结尾换行都计入摘要。未启用持久回执的旧提交和回执沿用原格式。
 - `required_group_id` 是代表有权访问且审阅时已绑定的组。事务开始编辑前，Relay 确认该绑定仍存在。批次可移除该锚点并同时保留或增加另一条关系。
 - `expected` 中每项都对应一个 `edits` 项。省略某个编辑组的预期项表示审阅时该关系不存在。新增时可传空数组。编辑项须显式提供 `priority`，使用整数设置组内优先级，使用 `null` 移除关系。与当前状态相同的编辑会跳过关系写入。
 - 一次最多提交 100 个账户和合计 500 项编辑，请求体最多 512 KiB。账户 ID 和组 ID 为正的 JSON int64 数字，优先级为有符号 32 位整数。每个账户和每组预期、编辑各只出现一次。操作标识使用最多 128 字节、无空白的可打印字符串。
 - 可选的 `expected_pool_counts` 给移除操作附加整组容量预期。使用时，每个计划移除已有关系的组恰好提供一项，凭据还须覆盖这些组的 `groups.capacity.read`。计数包括同平台、未软删除的绑定账户，也包括停用和影子账户。Relay 在事务中重新计数。AE 代表流程为每个移除组提供该预期。
 - 账户、锚点和编辑组采用同一个原生平台。锚点和编辑组都须启用。影子账户及其母账户沿用受限写入限制。提交后每个账户至少保留一条绑定，以免进入未分组调度池。移除后原生平台池会为空时，Relay 在同一事务中验证该分组的本地活跃订阅；仍有活跃订阅时拒绝整批提交。
 
-成功和已提交批次的重放均使用 HTTP 200。
+已提交的持久操作及其同内容重放使用 HTTP 200，并返回原操作的证据绑定。
 
 ```json
-{"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05","authority_id":"492ee181-7f74-437c-8248-37260cea918e"}}
+{"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05","authority_id":"492ee181-7f74-437c-8248-37260cea918e","relay_key_id":"2bc41f316d2cf9cda58b1431","request_sha256":"bab975e45f47a3dbed15f25948280a899554ae05924c7439a4329fefb55f96e3","status":"committed"}}
 ```
 
 写入结果未知时，使用提交时相同的受限凭据版本和相同的 `X-Relay-Authority-ID` 请求头调用只读 `GET /api/v1/admin/accounts/group-relationships/operations/:operation_key`。已核实的成功回执只包含操作标识、数据源标识和提交状态。
@@ -127,7 +128,15 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 {"code":0,"message":"success","data":{"operation_key":"8cc79414-1097-4a2b-a64c-e69cc3c7da05","authority_id":"492ee181-7f74-437c-8248-37260cea918e","status":"committed"}}
 ```
 
-回执沿用现有写操作幂等保留时间，默认 24 小时。未找到、已过期、旧请求未绑定数据源或凭据版本已变化时返回 404。它表示无法从该查询确认结果，AE 继续保留未知操作涉及的占用。回执查询不会重放提交。这一契约未定义取消。
+受限回执沿用现有写操作幂等保留时间，默认 24 小时。未找到、已过期、旧请求未绑定数据源或凭据版本已变化时返回 404。
+
+### 已确认未提交及管理员恢复
+
+收到 `503 ACCOUNT_POOL_NOT_COMMITTED` 时，标准错误响应的 `metadata` 提供相同的四项操作身份及 `status:not_committed`。进入工作阶段后的部分业务拒绝维持原 HTTP 状态和原因，在已有同样确定证据时附同样的 metadata。AE 只用精确匹配的证据结束已派发操作的占用。普通 503、提交响应丢失、回执缺失或过期仍表示结果未知。
+
+全权 Relay 管理员可只读调用 `GET /api/v1/admin/accounts/group-relationships/recovery`，请求头 `X-Relay-Authority-ID` 必须为原数据源，查询参数为原 `relay_key_id`、`operation_key` 和 `request_sha256`。只有四项都匹配才返回标准成功响应，data 含同样四项以及 `status:committed` 或 `status:not_committed`。受限池密钥无法调用。正常轮换、撤销或通用回执清理后，管理员仍可按原身份查证。旧提交、摘要缺失或没有精确证据时继续保持未知。恢复查询不会派发、取消或修改操作。
+
+持久终态只保存权威标识、原密钥 ID、操作键哈希、请求摘要和终态。成功终态与关系变更和调度 outbox 一起提交。锁冲突只有在回滚到操作保存点成功，并在仍持有操作键锁时成功提交未提交终态，才成为确定结果。同一个操作键的请求随后只能回读或被拒绝。终态不参与通用幂等或审计清理，数据库备份和恢复须和关系数据一起保留。历史异步请求审计缺少事务内绑定，无法回填终态。
 
 | HTTP | `reason` | 含义 |
 | --- | --- | --- |
@@ -138,7 +147,8 @@ AE 服务端先从已认证用户会话读取当前代表权及对应的 Relay �
 | 409 | `ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS` | 批次操作会清空仍有本地活跃订阅的原生平台账号池 |
 | 409 | `ACCOUNT_POOL_OPERATION_CONFLICT` | 同一凭据的操作标识已用于另一批成功提交的内容 |
 | 422 | `ACCOUNT_POOL_INVALID` | 请求字段或关系无效，或组未启用、平台不一致 |
-| 503 | `ACCOUNT_POOL_UNAVAILABLE` | 临时不可提交，例如锁等待超时或存储不可用 |
+| 503 | `ACCOUNT_POOL_NOT_COMMITTED` | 工作已回滚且同键未提交终态已持久记录 |
+| 503 | `ACCOUNT_POOL_UNAVAILABLE` | 暂不可用或结果未知，无法确认操作终态 |
 
 ```json
 {"code":409,"reason":"ACCOUNT_POOL_STALE","message":"已审阅的账户池关系已变化，请刷新后重试"}

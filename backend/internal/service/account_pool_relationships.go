@@ -22,6 +22,7 @@ var (
 	ErrAccountPoolStale               = infraerrors.Conflict("ACCOUNT_POOL_STALE", "已审阅的账户池关系已变化，请刷新后重试")
 	ErrAccountPoolConflict            = infraerrors.Conflict("ACCOUNT_POOL_OPERATION_CONFLICT", "操作标识已用于另一批次")
 	ErrAccountPoolInvalid             = infraerrors.New(http.StatusUnprocessableEntity, "ACCOUNT_POOL_INVALID", "账户池批次或关系无效")
+	ErrAccountPoolNotCommitted        = infraerrors.ServiceUnavailable("ACCOUNT_POOL_NOT_COMMITTED", "账户池操作已终止且未提交")
 	ErrAccountPoolUnavailable         = infraerrors.ServiceUnavailable("ACCOUNT_POOL_UNAVAILABLE", "账户池提交暂不可用")
 )
 
@@ -31,6 +32,8 @@ type AccountPoolBatch struct {
 	Platform           string               `json:"platform"`
 	Accounts           []AccountPoolAccount `json:"accounts"`
 	ExpectedPoolCounts []AccountPoolCount   `json:"expected_pool_counts,omitempty"`
+	DurableReceipt     bool                 `json:"durable_receipt,omitempty"`
+	RequestSHA256      string               `json:"-"`
 }
 
 type AccountPoolCount struct {
@@ -70,6 +73,9 @@ func (s *adminServiceImpl) CommitAccountPoolRelationships(ctx context.Context, b
 // Normalize validates the input and gives equivalent requests the same ordering
 // for comparisons and idempotency. An absent expected relation means unbound.
 func (batch *AccountPoolBatch) Normalize() error {
+	if batch.DurableReceipt && (batch.AuthorityID == "" || !validLowerHex(batch.RequestSHA256, 64)) {
+		return ErrAccountPoolInvalid
+	}
 	if batch.AuthorityID != "" && (!ValidRelayAuthorityID(batch.AuthorityID) || !ValidAccountPoolReceiptKey(batch.OperationKey)) {
 		return ErrAccountPoolInvalid
 	}

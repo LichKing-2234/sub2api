@@ -10,11 +10,12 @@ const (
 	AccountPoolBatchPath      = "/api/v1/admin/accounts/group-relationships/batch"
 	AccountPoolCapabilityPath = "/api/v1/admin/accounts/group-relationships/capability"
 	AccountPoolReceiptPath    = "/api/v1/admin/accounts/group-relationships/operations/:operation_key"
+	AccountPoolRecoveryPath   = "/api/v1/admin/accounts/group-relationships/recovery"
 	RelayAuthorityHeader      = "X-Relay-Authority-ID"
 )
 
 func IsAccountPoolRoute(path string) bool {
-	return path == AccountPoolBatchPath || path == AccountPoolCapabilityPath || path == AccountPoolReceiptPath
+	return path == AccountPoolBatchPath || path == AccountPoolCapabilityPath || path == AccountPoolReceiptPath || path == AccountPoolRecoveryPath
 }
 
 type Permission struct {

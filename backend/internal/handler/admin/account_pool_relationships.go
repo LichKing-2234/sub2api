@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
@@ -38,13 +41,17 @@ func (h *AccountHandler) AccountPoolRelationships(c *gin.Context) {
 		}
 		c.Header("Cache-Control", "no-store")
 		c.Header(adminaccess.RelayAuthorityHeader, id)
-		response.Success(c, gin.H{"version": 1, "local_subscription_guard": true, "authority_id": id})
+		response.Success(c, gin.H{
+			"version": 1, "local_subscription_guard": true, "authority_id": id,
+			"durable_pool_receipts": true, "relay_key_id": principal.KeyID,
+		})
 		return
 	case adminaccess.AccountPoolReceiptPath:
 		h.accountPoolReceipt(c)
 		return
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 512<<10))
+	bodyHash := sha256.New()
+	decoder := json.NewDecoder(io.TeeReader(http.MaxBytesReader(c.Writer, c.Request.Body, 512<<10), bodyHash))
 	decoder.DisallowUnknownFields()
 	var batch service.AccountPoolBatch
 	if err := decoder.Decode(&batch); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
@@ -52,6 +59,9 @@ func (h *AccountHandler) AccountPoolRelationships(c *gin.Context) {
 		return
 	}
 
+	if batch.DurableReceipt {
+		batch.RequestSHA256 = hex.EncodeToString(bodyHash.Sum(nil))
+	}
 	if len(batch.OperationKey) > 0 && len(batch.OperationKey) <= 128 {
 		c.Set("admin_key_operation_key_hash", service.HashIdempotencyKey(batch.OperationKey))
 	}
@@ -64,7 +74,49 @@ func (h *AccountHandler) AccountPoolRelationships(c *gin.Context) {
 		c.Header(adminaccess.RelayAuthorityHeader, batch.AuthorityID)
 		data["authority_id"] = batch.AuthorityID
 	}
+	if batch.DurableReceipt {
+		c.Header("Cache-Control", "no-store")
+		response.Success(c, service.AccountPoolEvidence{
+			AuthorityID: batch.AuthorityID, OperationKey: batch.OperationKey,
+			RelayKeyID: principal.KeyID, RequestSHA256: batch.RequestSHA256, Status: service.AccountPoolOutcomeCommitted,
+		})
+		return
+	}
 	response.Success(c, data)
+}
+
+func (h *AccountHandler) AccountPoolRecovery(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	ctx := c.Request.Context()
+	if adminaccess.RestrictedFromContext(ctx) != nil {
+		response.ErrorFrom(c, service.ErrAccountPoolScopeDenied)
+		return
+	}
+	headers := c.Request.Header.Values(adminaccess.RelayAuthorityHeader)
+	if len(headers) != 1 {
+		response.ErrorFrom(c, service.ErrAccountPoolInvalid)
+		return
+	}
+	evidence := service.AccountPoolEvidence{
+		AuthorityID: headers[0], OperationKey: c.Query("operation_key"),
+		RelayKeyID: c.Query("relay_key_id"), RequestSHA256: c.Query("request_sha256"),
+	}
+	if !evidence.Valid() {
+		response.ErrorFrom(c, service.ErrAccountPoolInvalid)
+		return
+	}
+	api, ok := h.adminService.(service.AccountPoolRecoveryReader)
+	if !ok {
+		response.ErrorFrom(c, service.ErrAccountPoolUnavailable)
+		return
+	}
+	found, err := api.LookupAccountPoolEvidence(ctx, evidence)
+	if err != nil {
+		accountPoolResponseError(c, err)
+		return
+	}
+	c.Header(adminaccess.RelayAuthorityHeader, found.AuthorityID)
+	response.Success(c, found)
 }
 
 func (h *AccountHandler) accountPoolReceipt(c *gin.Context) {
@@ -89,7 +141,7 @@ func (h *AccountHandler) accountPoolReceipt(c *gin.Context) {
 }
 
 func accountPoolResponseError(c *gin.Context, err error) {
-	if infraerrors.Code(err) >= 500 {
+	if infraerrors.Code(err) >= 500 && !errors.Is(err, service.ErrAccountPoolNotCommitted) {
 		err = service.ErrAccountPoolUnavailable.WithCause(err)
 	}
 	if infraerrors.Code(err) == http.StatusForbidden {

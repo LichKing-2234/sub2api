@@ -368,6 +368,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.GET("/group-relationships/capability", h.Admin.Account.AccountPoolRelationships)
 		accounts.POST("/group-relationships/batch", h.Admin.Account.AccountPoolRelationships)
 		accounts.GET("/group-relationships/operations/:operation_key", h.Admin.Account.AccountPoolRelationships)
+		accounts.GET("/group-relationships/recovery", h.Admin.Account.AccountPoolRecovery)
 		accounts.GET("/upstream-billing-rates", h.Admin.Account.GetUpstreamBillingRates)
 		accounts.GET("/upstream-billing-probe/settings", h.Admin.Account.GetUpstreamBillingProbeSettings)
 		accounts.PUT("/upstream-billing-probe/settings", h.Admin.Account.UpdateUpstreamBillingProbeSettings)

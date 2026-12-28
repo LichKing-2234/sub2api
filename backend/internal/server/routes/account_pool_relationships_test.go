@@ -27,7 +27,7 @@ type accountPoolRouteAPI struct {
 	legacyCalls int
 }
 
-func (api *accountPoolRouteAPI) CommitAccountPoolRelationships(_ context.Context, batch service.AccountPoolBatch) error {
+func (api *accountPoolRouteAPI) CommitAccountPoolRelationships(ctx context.Context, batch service.AccountPoolBatch) error {
 	if err := batch.Normalize(); err != nil {
 		return err
 	}
@@ -43,6 +43,11 @@ func (api *accountPoolRouteAPI) CommitAccountPoolRelationships(_ context.Context
 		return service.ErrAccountPoolScopeDenied
 	case "unavailable":
 		return errors.New("private database details")
+	case "not-committed":
+		return service.ErrAccountPoolNotCommitted.WithMetadata(service.AccountPoolEvidence{
+			AuthorityID: batch.AuthorityID, OperationKey: batch.OperationKey,
+			RelayKeyID: adminaccess.FromContext(ctx).KeyID, RequestSHA256: batch.RequestSHA256, Status: service.AccountPoolOutcomeNotCommitted,
+		}.Metadata())
 	default:
 		return nil
 	}
@@ -91,6 +96,17 @@ func (*accountPoolRouteAPI) ListUsers(context.Context, int, int, service.UserLis
 	return nil, 0, nil
 }
 
+func (*accountPoolRouteAPI) LookupAccountPoolEvidence(_ context.Context, evidence service.AccountPoolEvidence) (service.AccountPoolEvidence, error) {
+	if evidence.AuthorityID != testRelayAuthority {
+		return service.AccountPoolEvidence{}, service.ErrAccountPoolAuthorityMismatch
+	}
+	if evidence.OperationKey != "op" {
+		return service.AccountPoolEvidence{}, service.ErrAccountPoolReceiptUnknown
+	}
+	evidence.Status = service.AccountPoolOutcomeCommitted
+	return evidence, nil
+}
+
 func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	keys := &scopedRouteKeys{}
@@ -136,12 +152,12 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 	}
 
 	const valid = `{"operation_key":"op","platform":"openai","accounts":[{"account_id":65,"required_group_id":1,"expected":[],"edits":[{"group_id":2,"priority":7}]}]}`
-	var poolKey string
+	var poolKey, poolKeyID string
 	for _, permission := range []string{"accounts.groups", adminaccess.AccountPoolWrite} {
 		policy := adminaccess.Policy{Rules: []adminaccess.Rule{{
 			Permissions: []string{permission}, GroupIDs: []int64{1, 2}, AccountTypes: []string{"apikey"}, Platforms: []string{"openai"},
 		}}}
-		key, _, err := settings.CreateScopedAdminKey(context.Background(), service.ScopedAdminKeyInput{Name: "Pool test", Enabled: true, Policy: policy}, 9)
+		key, item, err := settings.CreateScopedAdminKey(context.Background(), service.ScopedAdminKeyInput{Name: "Pool test", Enabled: true, Policy: policy}, 9)
 		require.NoError(t, err)
 		capability := request(http.MethodGet, adminaccess.AccountPoolCapabilityPath, "", key)
 		batch := request(http.MethodPost, adminaccess.AccountPoolBatchPath, valid, key)
@@ -153,10 +169,10 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 			require.Equal(t, http.StatusForbidden, request(http.MethodGet, strings.Replace(adminaccess.AccountPoolReceiptPath, ":operation_key", "op", 1), "", key, testRelayAuthority).Code)
 			continue
 		}
-		poolKey = key
+		poolKey, poolKeyID = key, item.ID
 		require.Equal(t, http.StatusOK, capability.Code)
 		require.Equal(t, testRelayAuthority, capability.Header().Get(adminaccess.RelayAuthorityHeader))
-		require.JSONEq(t, `{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true,"authority_id":"`+testRelayAuthority+`"}}`, capability.Body.String())
+		require.JSONEq(t, `{"code":0,"message":"success","data":{"version":1,"local_subscription_guard":true,"authority_id":"`+testRelayAuthority+`","durable_pool_receipts":true,"relay_key_id":"`+poolKeyID+`"}}`, capability.Body.String())
 		require.Equal(t, http.StatusOK, batch.Code)
 		require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op"}}`, batch.Body.String())
 		require.Equal(t, 1, api.calls, "capability cannot invoke a write")
@@ -201,6 +217,26 @@ func TestAccountPoolRoutesAndExistingAdminUpdate(t *testing.T) {
 	submitted := request(http.MethodPost, adminaccess.AccountPoolBatchPath, bound, poolKey)
 	require.Equal(t, http.StatusOK, submitted.Code)
 	require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op","authority_id":"`+testRelayAuthority+`"}}`, submitted.Body.String())
+
+	durable := strings.Replace(bound, `"operation_key":`, `"durable_receipt":true,"operation_key":`, 1) + "\n"
+	durableResponse := request(http.MethodPost, adminaccess.AccountPoolBatchPath, durable, poolKey)
+	require.Equal(t, http.StatusOK, durableResponse.Code)
+	require.JSONEq(t, `{"code":0,"message":"success","data":{"operation_key":"op","authority_id":"`+testRelayAuthority+`","relay_key_id":"`+poolKeyID+`","request_sha256":"`+service.HashIdempotencyKey(durable)+`","status":"committed"}}`, durableResponse.Body.String())
+	busy := strings.Replace(durable, `"op"`, `"not-committed"`, 1)
+	negative := request(http.MethodPost, adminaccess.AccountPoolBatchPath, busy, poolKey)
+	require.Equal(t, http.StatusServiceUnavailable, negative.Code)
+	require.Contains(t, negative.Body.String(), `"reason":"ACCOUNT_POOL_NOT_COMMITTED"`)
+	require.Contains(t, negative.Body.String(), `"request_sha256":"`+service.HashIdempotencyKey(busy)+`"`)
+	require.Contains(t, negative.Body.String(), `"status":"not_committed"`)
+	require.Contains(t, negative.Body.String(), `"relay_key_id":"`+poolKeyID+`"`)
+
+	recoveryPath := adminaccess.AccountPoolRecoveryPath + "?operation_key=op&relay_key_id=" + poolKeyID + "&request_sha256=" + service.HashIdempotencyKey(durable)
+	recovery := request(http.MethodGet, recoveryPath, "", "browser", testRelayAuthority)
+	require.Equal(t, http.StatusOK, recovery.Code)
+	require.JSONEq(t, durableResponse.Body.String(), recovery.Body.String())
+	require.Equal(t, testRelayAuthority, recovery.Header().Get(adminaccess.RelayAuthorityHeader))
+	require.Equal(t, http.StatusForbidden, request(http.MethodGet, recoveryPath, "", poolKey, testRelayAuthority).Code)
+	require.Equal(t, http.StatusUnprocessableEntity, request(http.MethodGet, recoveryPath, "", "browser").Code)
 
 	calls := api.calls
 	receiptPath := strings.Replace(adminaccess.AccountPoolReceiptPath, ":operation_key", "op", 1)
