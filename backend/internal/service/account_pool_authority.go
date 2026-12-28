@@ -21,11 +21,9 @@ func ValidRelayAuthorityID(id string) bool {
 
 // Receipt keys travel as a single URL path segment.
 func ValidAccountPoolReceiptKey(key string) bool {
+	const pathCharacters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~"
 	return len(key) > 0 && len(key) <= 128 && key != "." && key != ".." &&
-		strings.IndexFunc(key, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-				r == '-' || r == '_' || r == '.' || r == '~')
-		}) < 0
+		strings.IndexFunc(key, func(r rune) bool { return !strings.ContainsRune(pathCharacters, r) }) < 0
 }
 
 func (s *adminServiceImpl) AccountPoolAuthorityID(ctx context.Context) (string, error) {
